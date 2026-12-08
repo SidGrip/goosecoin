@@ -1,0 +1,549 @@
+{
+ "files": {
+  "cases/body.jsonl": {
+   "sha256": "8b78689da28bb7e5dc814889f2ca56f2df9d5aa9eb97a9606e9141554b6f539e",
+   "vectors": "97"
+  },
+  "cases/edge.jsonl": {
+   "sha256": "46863071a29a88a2c8c11bd83ab6c7bf74fdc9d0882bfbbbe8e5c2b4a67cabce",
+   "vectors": "740"
+  },
+  "cases/family.jsonl": {
+   "sha256": "b0d37860a9a4a184dded53b07e0a01f5e6fb7b142472f14fc29ea08c0a3ace0c",
+   "vectors": "470"
+  },
+  "cases/framed.jsonl": {
+   "sha256": "235c29ea2b84009a39045d6ed67854b8fe58c676e240fcbf15d76ad5d4ce60aa",
+   "vectors": "6"
+  },
+  "cases/header.jsonl": {
+   "sha256": "3f0a94fce065e6aedac50f42f9e8f568dde22dfe13fe8d24a421ba0505aae826",
+   "vectors": "111"
+  },
+  "cases/hole.jsonl": {
+   "sha256": "0939eb48872d222ea8aa4f86906beda009d64be995e1f7784f1b83dca4eb075e",
+   "vectors": "26"
+  },
+  "cases/members.jsonl": {
+   "sha256": "a15554765eaf65bd18370566aec1e62e2ce55675d1f15072b6879a61a51e619c",
+   "vectors": "21"
+  },
+  "cases/money.jsonl": {
+   "sha256": "5c52d6a207c04e7925280e300d0403d969b9dba4bd71b6afbe6a573eafe428c6",
+   "vectors": "72"
+  },
+  "cases/offer.jsonl": {
+   "sha256": "968b948288b3fbd7bc3a6faad5a641ddb7c5c11b73c5026acef41097b2afa7e3",
+   "vectors": "154"
+  },
+  "cases/order.jsonl": {
+   "sha256": "0115cbf2567b27b699de5d9ccb6c501ee086cbb32986ec3557320ac722676927",
+   "vectors": "210"
+  },
+  "cases/snap.jsonl": {
+   "sha256": "597bf63956091876b42b049a97e55b4f75ea01468066720f8f6942133a0acd4b",
+   "vectors": "151"
+  },
+  "cases/tx.jsonl": {
+   "sha256": "bc2d0706ec27a19a188ab7aaf441f2031ffa349ff2a70f3839f74479e676340f",
+   "vectors": "135"
+  },
+  "chains/deep-header.jsonl": {
+   "sha256": "ad576affc03a731d467da65a9f3af20123b9f8d4b6f64d3dae0057eae9e2ad9d",
+   "vectors": "1"
+  },
+  "chains/deep-snap.jsonl": {
+   "sha256": "8a85a6385d1d7d9d1a4f089744f6636758613714fa64e91b02613f6641222ca1",
+   "vectors": "1"
+  },
+  "chains/deep-tx.jsonl": {
+   "sha256": "cf2d0a4e2edaf760398af65174b61dcd8ba930f90954ba25baad46c9c0b18857",
+   "vectors": "1"
+  },
+  "chains/deep3-snap.jsonl": {
+   "sha256": "33ee06438166b820605c9658a8650280d0aceed8c054bdfb1734da431627e54a",
+   "vectors": "1"
+  },
+  "chains/eco-admin.jsonl": {
+   "sha256": "61a0f2261991e3d8484b787773416b69c0fc6cf9f7f00376c646a9c1e11026d2",
+   "vectors": "1"
+  },
+  "chains/eco-days.jsonl": {
+   "sha256": "bc99ca27d0cfdc65b9958bed384b8b7d82b08c0fc1d0321442d3fc21a8ebd4f6",
+   "vectors": "1"
+  },
+  "chains/eco-drip7.jsonl": {
+   "sha256": "3df3b2bee5061aa9c38793215560a5a9d6220c573c13cec8495091a21e487e3f",
+   "vectors": "1"
+  },
+  "chains/eco-long.jsonl": {
+   "sha256": "760dde47b2c1875df24647232d866048a806fc43de6b199fba791e08135e7574",
+   "vectors": "1"
+  },
+  "chains/eco-saturated.jsonl": {
+   "sha256": "49c367c84665714cbf0a0adce1db0d5a1d2316deed1840267341fee88273f928",
+   "vectors": "1"
+  },
+  "chains/eco-spread254.jsonl": {
+   "sha256": "bda819a4e5e4e9d9b883e3995ce3f47870610807cb5b44162651e996a9a024da",
+   "vectors": "1"
+  },
+  "chains/eco-supply.jsonl": {
+   "sha256": "cae73f725dd63ff62fa1352043e1b12bffc201ddfea28f2d6101fc431c8fad3b",
+   "vectors": "1"
+  },
+  "chains/edge-reward.jsonl": {
+   "sha256": "52ef33a8eb21da06e910322e7271340142a3f2690d837ce00d40f31e5ff6fb27",
+   "vectors": "1"
+  },
+  "chains/fam-a.jsonl": {
+   "sha256": "5e6ed0d43db429aa411c792aec2b8b5e4c2efed0adab80f66f1f27f65d7acc1e",
+   "vectors": "1"
+  },
+  "chains/fam-b.jsonl": {
+   "sha256": "9d915768303296c006401327e06587d8a9a3b62f11261b911285390f9b824c8b",
+   "vectors": "1"
+  },
+  "chains/fam-c.jsonl": {
+   "sha256": "ad71e421c90f317d4184a0ad22f8fea12ff8d7043bd898424857d55cb54e7e29",
+   "vectors": "1"
+  },
+  "chains/fam-d.jsonl": {
+   "sha256": "2709139f260c1241c0fe2346bc4550097d757ab68199dcc1e8eac7b5c1f8b871",
+   "vectors": "1"
+  },
+  "chains/fam-e.jsonl": {
+   "sha256": "c2a050d9195e5e4e616316f60e08f37df488ffbead8b0fbbce09f7efba690766",
+   "vectors": "1"
+  },
+  "chains/framed-deep.jsonl": {
+   "sha256": "4bdcd406a01e0cc85430a5e2d47b69875c320a46d071cee03b536d82f8bda8de",
+   "vectors": "1"
+  },
+  "chains/framed.jsonl": {
+   "sha256": "bcfc6e732f4b4885c13ed4f75ba1191df61d540e7e8cec83fbb776024f308d62",
+   "vectors": "1"
+  },
+  "chains/funds-deep.jsonl": {
+   "sha256": "a916bc5342936723f4f795e1313102c6eaaa595134868f7aa6f76fd039d811d3",
+   "vectors": "1"
+  },
+  "chains/funds-odd-economy.jsonl": {
+   "sha256": "795fb36b22b81a32f3a4387736d29c17363471c424148ee4cc78fb90252f0b9b",
+   "vectors": "1"
+  },
+  "chains/hole-admin.jsonl": {
+   "sha256": "1f2f3efd8c406dffde8cb240106ec95ba3921307d35e1001cc7b6b4abbc65e4a",
+   "vectors": "1"
+  },
+  "chains/hole-drip.jsonl": {
+   "sha256": "801a1565494dae385e8d89aa5a04c6a0a92f635051a00bd8596c7d84796c2e22",
+   "vectors": "1"
+  },
+  "chains/hole-payout-cap.jsonl": {
+   "sha256": "021db99da6efe14b70d8718e49f1299b4d4050cebfb95de46d51c5a0cfc0070e",
+   "vectors": "1"
+  },
+  "chains/hole-payout-no-share.jsonl": {
+   "sha256": "6de456df5dd187fe4bbf8bfd95ecbc6aad2fb12f3e2a87d0eaadef1e6e5ec676",
+   "vectors": "1"
+  },
+  "chains/hole-payout-tiny-pool.jsonl": {
+   "sha256": "6537a4d536d8ea914777eb5ecf8bbfecd034ce7c36a661fbb77615316fa139fa",
+   "vectors": "1"
+  },
+  "chains/hole-payout-wide.jsonl": {
+   "sha256": "62e74389551ed198e21f594d18d4f48fa303fdbefffa8b4f35590be927dd2b46",
+   "vectors": "1"
+  },
+  "chains/hole-payout.jsonl": {
+   "sha256": "9a119bf31e5cd3e7d141ed3f2f78166877abab6ca224c999f807dc583f1f537f",
+   "vectors": "1"
+  },
+  "chains/hole-snap.jsonl": {
+   "sha256": "01da24c1813ccfc87ea164b08d8329ea0cc9a4d8a6782555db1cde2805c8609e",
+   "vectors": "1"
+  },
+  "chains/hole-three.jsonl": {
+   "sha256": "cba519d025397640fc23ba52c1640ed589b2b028c9ce7bf95bbc7c5a34e3d3d1",
+   "vectors": "1"
+  },
+  "chains/limits-counts.jsonl": {
+   "sha256": "bb41d3481195324dc94de4762c077ef0a957b6161aa0811b415655d3661b25ed",
+   "vectors": "1"
+  },
+  "chains/limits-header.jsonl": {
+   "sha256": "2e08dbe01bf47182b551fd01cccc9555cf18f5c70ce3f69255aae0598d458451",
+   "vectors": "1"
+  },
+  "chains/limits-members.jsonl": {
+   "sha256": "aa3f6f782afe1fdbb83959bb77055f405c98097c803121e2fe67d3ce1ef13b71",
+   "vectors": "1"
+  },
+  "chains/members-more.jsonl": {
+   "sha256": "3d956ca8cb958c776691c452a5b4543d43e72fb77af7f90445e229de8ac14568",
+   "vectors": "1"
+  },
+  "chains/offer-deep.jsonl": {
+   "sha256": "42b191ea3ded4f399fd5759195aabf49f8a2106f31084fbf23fce3d4ce9ed6d3",
+   "vectors": "1"
+  },
+  "chains/offer-edges.jsonl": {
+   "sha256": "45d5b633aa5a6fea8117272159664e050541d81987684aadd838255a80976798",
+   "vectors": "1"
+  },
+  "chains/offer-framing.jsonl": {
+   "sha256": "dcc5d7844ffc07736f378bf35bf28d78a535858523cef58493e2385a57c3b625",
+   "vectors": "1"
+  },
+  "chains/offer-height.jsonl": {
+   "sha256": "4aaa4403f3d28bf9ba694420fd17757d0bcb0c3b51c8e3518717277550b07412",
+   "vectors": "1"
+  },
+  "chains/offer-next-oracles.jsonl": {
+   "sha256": "7632225066c3aefb2c16ba5e14f170a1440a0ebdc479a1f2807c8a884da9de4a",
+   "vectors": "1"
+  },
+  "chains/offer-odd.jsonl": {
+   "sha256": "050e13c9b08ed3703506fd8e3812b0fb3a98668d393f8c798b7549212f466cb5",
+   "vectors": "1"
+  },
+  "chains/offer-tiny.jsonl": {
+   "sha256": "d59eba94deb987a0dbbb811959d38bef8e2b0ce7daa30f72bd6b87f0ac2bdf56",
+   "vectors": "1"
+  },
+  "chains/offer-users.jsonl": {
+   "sha256": "357f188a053c1073210aced93e18f287bd282dde1764220e8ba65f4bce2f7d04",
+   "vectors": "1"
+  },
+  "chains/order-pairs.jsonl": {
+   "sha256": "6961573dc606e3c03e5bcd9bc82420f3e599890c44272ea998ff87378aad4cc2",
+   "vectors": "1"
+  },
+  "chains/parents.jsonl": {
+   "sha256": "a0da9e2bbd10bb0ae4a1764d5325397ab14dad7752cac0ac3577930c1e132abd",
+   "vectors": "1"
+  },
+  "chains/rebind-snap.jsonl": {
+   "sha256": "de913accd506396d8a85d4e395b9fa8dc85d9cc9ccfe2b21ae2e7570b90bbcdb",
+   "vectors": "1"
+  },
+  "chains/spread-walk.jsonl": {
+   "sha256": "62b5bb73dc4182afec91f4e39a65a998a3e46219920667d3f08b07132d67bc8f",
+   "vectors": "1"
+  },
+  "chains/swap-snap.jsonl": {
+   "sha256": "ba4000319dfb077eb636d05e6dfa2c73eced8864f55a6307c6947f289e741def",
+   "vectors": "1"
+  },
+  "chains/sweep-deep-three-oracles.jsonl": {
+   "sha256": "dd516ced8b49bca4775e896d1815b9819681ee373bb7449527a342195ae3ff9e",
+   "vectors": "1"
+  },
+  "chains/sweep-deep.jsonl": {
+   "sha256": "f254b9762bfd5888020bd0af4f5e108ff05486bdab71682c52525511691cf5c1",
+   "vectors": "1"
+  },
+  "chains/sweep-late-start.jsonl": {
+   "sha256": "2360841c46d7301c00ad9bafedf3b836e11dee513de6269e032900dad6650a5c",
+   "vectors": "1"
+  },
+  "chains/sweep-odd-economy.jsonl": {
+   "sha256": "fe185aebf8469c1562c9b231ebaccae2124dda1f46d790ebec34472b3afac60b",
+   "vectors": "1"
+  },
+  "chains/sweep-short-unsorted-oracles.jsonl": {
+   "sha256": "77dd9a7ca42b2b0d0375ebfd376a48b342848bd0071a6f2ab1bf0f0bdd29cd3f",
+   "vectors": "1"
+  },
+  "chains/sweep-short.jsonl": {
+   "sha256": "e7388f4f1ca32dcc6b7bba728d8fa720bf6b9f28b75a7c265925fc9d19d59765",
+   "vectors": "1"
+  },
+  "chains/sweep-small-limits.jsonl": {
+   "sha256": "efb254007aa1c72e8d9846a68d69f696ca80d6efabf59b2e2107defa05424c30",
+   "vectors": "1"
+  },
+  "chains/time-max.jsonl": {
+   "sha256": "be55a98128cdd3a7cc6798a6c656119fa98df724f0f44bbd4c914c277462769e",
+   "vectors": "1"
+  },
+  "chains/tiny-body.jsonl": {
+   "sha256": "224b5f8fda28fff545bd704ba12a91118b7a6d20fa5c080becf4e51ff36c3c57",
+   "vectors": "1"
+  },
+  "chains/tranche-walk.jsonl": {
+   "sha256": "3e0d82b5e022e368ce2f286735678ea8203846c47080d885e6018881ad7f7672",
+   "vectors": "1"
+  },
+  "chains/ver-late-start.jsonl": {
+   "sha256": "dd85be88d6f4ca18b6dd553001f2e2d595679d632ead8eb05ae6f8751af1dfaa",
+   "vectors": "1"
+  },
+  "chains/ver-short-versions-three.jsonl": {
+   "sha256": "f997263889204a68bbcfbeb038dbd034fd3737d02fd2bfb2c722f553c80e04f4",
+   "vectors": "1"
+  },
+  "chains/ver-short-versions.jsonl": {
+   "sha256": "c4f1ff32bb9067bb4d421e70bfc387db011df241f3496295ed8e43e604944164",
+   "vectors": "1"
+  },
+  "chains/whole-balance-1.jsonl": {
+   "sha256": "a4e9ac24993ee89649fe7cd03ac58dd3fbb5f3f75f43631b48b948eaf1ae865a",
+   "vectors": "1"
+  },
+  "chains/whole-balance-2.jsonl": {
+   "sha256": "aa1f561a43056ea21fb6de1e9fef984ed52b2c9f5c256e2d49cf5806d1b9bf97",
+   "vectors": "1"
+  },
+  "nets/deep-three-oracles.json": {
+   "sha256": "fa467406fcbeabf881f54c57f3e8253c87648e249a375bdc33f6daab138f72f5",
+   "vectors": "0"
+  },
+  "nets/deep.json": {
+   "sha256": "b63377f296329ffc68cdc71875ede020582768d3177e3c2266132e6ce06b7562",
+   "vectors": "0"
+  },
+  "nets/eco-admin.json": {
+   "sha256": "45d5354d68a4f295a5cd26cf26932363d5c67c538e613fe462eaec4e4f435e7b",
+   "vectors": "0"
+  },
+  "nets/eco-days.json": {
+   "sha256": "da25eae876f8d11a3297353262fe11a89d2a99c6d7eddc7521f638d02852c42f",
+   "vectors": "0"
+  },
+  "nets/eco-drip7.json": {
+   "sha256": "dedf9d66051afd0372ca1b7a1fa96af1a5a8633caa88d2104abe07b3bb3647a8",
+   "vectors": "0"
+  },
+  "nets/eco-long.json": {
+   "sha256": "313d841dddc10acee939fc0054cfe7b34c09c7ff5e9b47c756c86f80dbf6ef6b",
+   "vectors": "0"
+  },
+  "nets/eco-saturated.json": {
+   "sha256": "28ac4ca7ef95beeb7dc12effea97758c2c7896709f2d0c01de2bb611f087c2ec",
+   "vectors": "0"
+  },
+  "nets/eco-spread254.json": {
+   "sha256": "f5c4571722754709f040f075de2e17be18fd03d1abb225be9264283eb86d010d",
+   "vectors": "0"
+  },
+  "nets/eco-supply.json": {
+   "sha256": "d204bc95462f734e326b05959eb28d2b97ab1cf10a35dcedf526485b9b00e318",
+   "vectors": "0"
+  },
+  "nets/edge-reward.json": {
+   "sha256": "2fc3c828c8177f412843c6e5d0c5fd2f9211e813b918c7974860d90454159c3a",
+   "vectors": "0"
+  },
+  "nets/fam-a.json": {
+   "sha256": "7668af74951f9015821036bc360a60969e485efa158a79f159108edc7e6a7aaf",
+   "vectors": "0"
+  },
+  "nets/fam-b.json": {
+   "sha256": "e433a375bb358f0b3bfb6179cecf37e0bdafaebd7056667219a0b2ee396cfc9d",
+   "vectors": "0"
+  },
+  "nets/fam-c.json": {
+   "sha256": "0e58ccb45c3027d5377bfb67b3db2e6cdb2be50129307ca3804e4c44e966e15c",
+   "vectors": "0"
+  },
+  "nets/fam-d.json": {
+   "sha256": "3f16fed8165a2993257ce15e8131ffe8329b8d24cab33e0950a2195b595ae643",
+   "vectors": "0"
+  },
+  "nets/fam-e.json": {
+   "sha256": "e4b9f48af7c57975b5ec6f9c719d01f5d54191ebbece955337072d25d508aa6a",
+   "vectors": "0"
+  },
+  "nets/goosecoin-3-test.json": {
+   "sha256": "16f30646a0114622a4b8da11fba70393853b7c1a5a07dc3499eab6a77387e851",
+   "vectors": "0"
+  },
+  "nets/hole-admin.json": {
+   "sha256": "5af8fd625670377a7b3f0c0fd585be42b8e9ec7f030826368487bef52eadeaab",
+   "vectors": "0"
+  },
+  "nets/hole-drip.json": {
+   "sha256": "9ab093f145243eb564fb629f28b49efae9b9e5bd1e11a8787a934519dd7dba02",
+   "vectors": "0"
+  },
+  "nets/hole-payout-cap.json": {
+   "sha256": "8a957319e10fadf6a915023ef5c74b0893ce5c869675098e03da9e7276f7be01",
+   "vectors": "0"
+  },
+  "nets/hole-payout-no-share.json": {
+   "sha256": "689722485b859f047b60048817c46f0d9eb85853e7b3dff09a6ac207b473b341",
+   "vectors": "0"
+  },
+  "nets/hole-payout-tiny-pool.json": {
+   "sha256": "ad6b82a5caaea047f80a3efd67f8cb02813d9c0c2f8cde74b701e9e5bd5d52e0",
+   "vectors": "0"
+  },
+  "nets/hole-payout-wide.json": {
+   "sha256": "86a3a67d0bf58ce527e41cc517d502138108c1607ab5932bad79536da53c925a",
+   "vectors": "0"
+  },
+  "nets/hole-payout.json": {
+   "sha256": "efdf3070a75e36c5c23394bca9566b7450f881be3ec4929007a71a12a833848d",
+   "vectors": "0"
+  },
+  "nets/hole-snap.json": {
+   "sha256": "21fbd20cc77d1dd781369781388d59fb732ecaf2b472746c8b36beb830708b56",
+   "vectors": "0"
+  },
+  "nets/late-start.json": {
+   "sha256": "7b3b3cd717c9137ff7db7f7b3f4d065bbd83af0960cfa68d4c41c1359173232f",
+   "vectors": "0"
+  },
+  "nets/money.json": {
+   "sha256": "1a27a146da4b4930bfbab0d9c69e66893fd4f9568dfd28a1eb09872cfeffecd9",
+   "vectors": "0"
+  },
+  "nets/odd-economy.json": {
+   "sha256": "8121f67a7188a481a0668b41ecddbbaa2789eebac1e68814674b955c57f59688",
+   "vectors": "0"
+  },
+  "nets/offer-users.json": {
+   "sha256": "a389de6e32c2cbdfe70bb5ece9f26104b3ecbe254eae923ec70229e33310e614",
+   "vectors": "0"
+  },
+  "nets/rehearsal.json": {
+   "sha256": "fc901b5222a7166f3ddc71b55dcfff17b4daaddfb652c829377fc03caf60c053",
+   "vectors": "0"
+  },
+  "nets/short-unsorted-oracles.json": {
+   "sha256": "0a0bcdc1fdd0feb48d02b6bfd14e85501a5cf4870f06631081fd5447af5071de",
+   "vectors": "0"
+  },
+  "nets/short-versions-three.json": {
+   "sha256": "59483c11ed905f3ff83869e6b18d8fc9cc35e3260bd3022541d88bb1361c844e",
+   "vectors": "0"
+  },
+  "nets/short-versions.json": {
+   "sha256": "594c91f69b2c96dbe8b1fa38bb80ef2a849c7d06d56ec57c9ac9c9c8781f9f4a",
+   "vectors": "0"
+  },
+  "nets/short.json": {
+   "sha256": "4845f2bb9a03057874966e1875cd1de198706c3f06e337dbca008349f7486ada",
+   "vectors": "0"
+  },
+  "nets/small-limits.json": {
+   "sha256": "24b8781acb7ae0a47d3e8be98ee221c25c703829da8e92d252e3232a1080e90b",
+   "vectors": "0"
+  },
+  "nets/spread.json": {
+   "sha256": "d462fec2dbef512be3a23a63b16e8af8550060202494bd095acf7acaa1a27d6c",
+   "vectors": "0"
+  },
+  "nets/tiny-body.json": {
+   "sha256": "59a76cf3160e970b7ef82c302cb4b8b0465274094641e9e21276c339cb5db1e0",
+   "vectors": "0"
+  },
+  "prim/address.jsonl": {
+   "sha256": "163a27cd04b6d36e0981b1322cc3bd6db975a070eee02598cee2107e449636ae",
+   "vectors": "19"
+  },
+  "prim/body.jsonl": {
+   "sha256": "b9dbb91382c06019eef6b0caf22fd1038ddaf9b5fe359c05b55c9e95df31e036",
+   "vectors": "102"
+  },
+  "prim/hash.jsonl": {
+   "sha256": "2b10bb9e6bc5d50f03ef2fff6c400041975658bdc45a9d8be6ce64620ba2d124",
+   "vectors": "217"
+  },
+  "prim/keys.jsonl": {
+   "sha256": "23a801047fa534ae0c7c63f219c7de325809db39fb07db4f9798f7206352a49e",
+   "vectors": "11"
+  },
+  "prim/layout.jsonl": {
+   "sha256": "8016b6ee17d9db4439d00bdd6a1039406fc9e6ee99d189d3ab15d18a1926a7bf",
+   "vectors": "63"
+  },
+  "prim/leaf.jsonl": {
+   "sha256": "05ffb697d151713ec0bfdee1b39daf6ce05a0eb3c839b4ab85d0e43d8bbf9a56",
+   "vectors": "14"
+  },
+  "prim/mldsa.jsonl": {
+   "sha256": "527fdcdc8ae203593881127a790a63ec38b0df0aaacc33914525c43a7edca69e",
+   "vectors": "58"
+  },
+  "prim/net-bad.jsonl": {
+   "sha256": "efbc39d704a30d4fa037d8ca2ced6ebc9fc03019478bdde8a935d1d7c491c95e",
+   "vectors": "208"
+  },
+  "prim/nets.jsonl": {
+   "sha256": "45f3b2c9d840628ab6c0050acf79d2f5dfef4f3702a90dcbf42635d15f6c88b3",
+   "vectors": "17"
+  },
+  "prim/pow-randomx.jsonl": {
+   "sha256": "23a48a65db85e05c1001c32c51d0e2b0476deb762c23031c173de5bedd3606d2",
+   "vectors": "20"
+  },
+  "prim/pow.jsonl": {
+   "sha256": "6290f5deac1787c035d8f487ef67768e5901361ba628f16aaab2d2367518de49",
+   "vectors": "30"
+  },
+  "prim/records.jsonl": {
+   "sha256": "a942d2700bf693392c2b5d0aae63784824e35217545318c22a6dc99e953cb3d2",
+   "vectors": "34"
+  },
+  "prim/statefile.jsonl": {
+   "sha256": "ac2092008b9d7d6f4bff3f31da676f3f53b8d18f35328312b5bffa1131ec43cd",
+   "vectors": "209"
+  },
+  "prim/target.jsonl": {
+   "sha256": "6cc89b166b60831931526fd92dd75892606ca3f1d85a1d6a3527d79bf06a7ac5",
+   "vectors": "63"
+  },
+  "prim/user.jsonl": {
+   "sha256": "66e4263cd7a100cdce086b020c5357ae646965f8aa8dd6aa59963e4fff3ca280",
+   "vectors": "8"
+  },
+  "regress/README.txt": {
+   "sha256": "700bd580732eb5f42ca3168c15cfb7922cbef4ac28695cf4b4ea450c9470d079",
+   "vectors": "0"
+  }
+ },
+ "format": "1",
+ "reason_codes": {
+  "E_ADMIN_NONCE": "12",
+  "E_ADMIN_SIG": "11",
+  "E_BODY": "130",
+  "E_BODY_ROOT": "25",
+  "E_BODY_SIZE": "16",
+  "E_CANON": "221",
+  "E_HEIGHT": "28",
+  "E_MINER": "26",
+  "E_NEW_MEMBERS": "22",
+  "E_PARENT": "15",
+  "E_POW": "11",
+  "E_SIZE": "13",
+  "E_SNAP_ADDR": "19",
+  "E_SNAP_CONFIRM": "29",
+  "E_SNAP_SIG": "36",
+  "E_SNAP_SIGNERS": "17",
+  "E_SNAP_TIME": "36",
+  "E_SNAP_USER": "14",
+  "E_SPLIT": "25",
+  "E_STATE_ROOT": "185",
+  "E_TARGET": "35",
+  "E_TIME": "58",
+  "E_TX_ADDR": "23",
+  "E_TX_AMOUNT": "27",
+  "E_TX_FEE": "18",
+  "E_TX_FUNDS": "52",
+  "E_TX_KEY": "10",
+  "E_TX_NONCE": "26",
+  "E_TX_SIG": "27",
+  "E_VERSION": "96"
+ },
+ "seeds": [
+  "11",
+  "12",
+  "13",
+  "14",
+  "15"
+ ],
+ "total": "3328"
+}

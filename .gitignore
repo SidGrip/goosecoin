@@ -1,0 +1,7 @@
+target/
+__pycache__/
+*.pyc
+testnet-run/
+chain3/native/build/
+chain/lib/*.so
+chain/lib/*.dll

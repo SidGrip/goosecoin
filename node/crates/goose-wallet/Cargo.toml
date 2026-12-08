@@ -1,0 +1,25 @@
+[package]
+name = "goose-wallet"
+version = "1.8.0"
+edition = "2021"
+publish = false
+description = "The goosecoin-3 wallet core: keys, goose1 addresses, recovery words, the key file, sends, pool sign-ins and the node's wallet calls. No screens: a UI layer sits on top."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "goosewallet"
+path = "src/main.rs"
+
+[dependencies]
+goose-rules = { path = "../goose-rules" }
+goose-node = { path = "../goose-node" }
+serde_json = { version = "1", features = ["preserve_order"] }
+ring = "0.17"
+sha2 = "0.10"
+sha3 = { version = "0.10", default-features = false }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+bip39 = { version = "2", default-features = false, features = ["std"] }
+zeroize = "1"

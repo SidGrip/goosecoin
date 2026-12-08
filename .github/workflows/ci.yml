@@ -1,0 +1,308 @@
+name: ci
+
+# One workflow for the whole repository, on every push and pull request.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The repository's standing rules (tools/repo_policy.py): the wallet makes no sound, and nothing private is
+  # published.
+  policy:
+    name: Repository policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # actions/checkout v4.2.2, pinned to its commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Policy check
+        run: python3 -I tools/repo_policy.py
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      # actions/checkout v4.2.2, pinned to its commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Vendored sources are at the pinned commits
+        shell: bash
+        run: ./vendor/check-pins.sh
+
+      # Build cache: the crates downloaded and the compiled dependencies, keyed on the OS, the lockfile and
+      # the vendored pins (a hit only skips compiling what did not change; every test still runs). The
+      # reproducible-build job never uses it. actions/cache v4.2.3, pinned to its commit.
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            node/target
+          key: rust-${{ runner.os }}-${{ hashFiles('node/Cargo.lock', 'node/vendor/PINS') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      # The wallet app's window is the system webview: WebKitGTK on Linux (WebView2 comes with Windows).
+      - name: Webview libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev xvfb
+
+      # Rust, cmake and the C/C++ compilers come with the GitHub runner images.
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      # The wallet app starts on this OS in both ways (light mode, its own node), with the screens
+      # built in; --check opens the wallet without a window and prints app.info and chain.status.
+      - name: Wallet app starts (both modes)
+        shell: bash
+        run: |
+          app=target/debug/goosecoin-wallet
+          out=$("$app" --data "$RUNNER_TEMP/w1" --light --pool http://127.0.0.1:9 --check)
+          echo "$out" | grep -q '"edition":"mini"' && echo "$out" | grep -q '"ui_files":[1-9]'
+          out=$("$app" --data "$RUNNER_TEMP/w2" --own-node --check)
+          echo "$out" | grep -q '"edition":"full"' && echo "$out" | grep -q '"source":"your node"'
+
+      # The real window opens (WebKitGTK under a virtual screen on Linux, WebView2 on Windows), the
+      # screens load and talk to the wallet; --smoke then quits with 0.
+      - name: Wallet window opens and its screens work
+        shell: bash
+        run: |
+          app=target/debug/goosecoin-wallet
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; else run=""; fi
+          $run "$app" --data "$RUNNER_TEMP/w3" --light --pool http://127.0.0.1:9 --smoke
+
+      # Windows: the window keeps a sane size when it is resized, maximized and restored (a test on a real
+      # PC saw its height jump to 65,535 px), and closes on WM_CLOSE like the X button.
+      - name: Wallet window resizes and restores (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public static class W {
+            [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rr, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool p);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+          }
+          '@
+          # closing the window keeps the wallet in the tray by default (the --smoke step above checks that it hides
+          # and shows again); this step checks that a real close message ends the wallet when that switch is off
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\w4" | Out-Null
+          Set-Content -Path "$env:RUNNER_TEMP\w4\settings.json" -Value '{"keep_in_tray": false}'
+          $p = Start-Process -FilePath target\debug\goosecoin-wallet.exe -ArgumentList '--data', "$env:RUNNER_TEMP\w4", '--light', '--pool', 'http://127.0.0.1:9' -PassThru
+          for ($i = 0; $i -lt 60 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh() }
+          $h = $p.MainWindowHandle
+          if ($h -eq 0) { throw 'the wallet window did not appear' }
+          Start-Sleep -Seconds 3
+          function Size($what) { $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r); $w = $r.Rr - $r.L; $hh = $r.B - $r.T; "$what : $w x $hh"; if ($hh -gt 5000 -or $w -gt 10000 -or $hh -lt 100) { throw "bad window size after $what : $w x $hh" } }
+          Size 'start'
+          [void][W]::MoveWindow($h, 50, 50, 800, 600, $true); Start-Sleep -Seconds 2; Size 'resize to 800x600'
+          [void][W]::MoveWindow($h, 50, 50, 1200, 800, $true); Start-Sleep -Seconds 2; Size 'resize to 1200x800'
+          [void][W]::ShowWindow($h, 3); Start-Sleep -Seconds 2; Size 'maximize'
+          [void][W]::ShowWindow($h, 9); Start-Sleep -Seconds 2; Size 'restore'
+          [void][W]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+          if (-not $p.WaitForExit(20000)) { $p.Kill(); throw 'the wallet did not close on WM_CLOSE' }
+          "closed with exit code $($p.ExitCode)"
+
+      # The Rust rules engine must give the reference's answer on every vector (spec/vectors/README.md).
+      - name: Test vectors (goose-rules against spec/vectors)
+        run: cargo run --release --locked -p goose-vectors --bin goose-vectors -- ../spec/vectors
+      - name: Vectors through the node core (goose-node)
+        run: cargo run --release --locked -p goose-vectors --bin core-vectors -- ../spec/vectors
+
+      # Fuzzing (R5): mutated inputs, seeded by spec/vectors, to every decoder that takes bytes from a
+      # peer, a pool or a file. A panic fails the job and prints the input (add it to spec/vectors/regress).
+      - name: Fuzz the decoders (Linux, 2 minutes)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo run --release --locked -p goose-fuzz -- ../spec/vectors --seconds 120 --seed "${GITHUB_RUN_NUMBER:-1}"
+
+      # 08a (a second science project) is Rust-only: its vectors are written by the Rust generator,
+      # must be reproduced byte for byte, pass both runners, and pass the hand check (hashlib only).
+      - name: Two-project vectors (spec 08a)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo run --release --locked -p goose-vectors --bin gen-two-projects -- "$RUNNER_TEMP/v2" --report "$RUNNER_TEMP/v2-report.json"
+          cp ../spec/vectors-2proj/README.md "$RUNNER_TEMP/v2/"
+          diff -r ../spec/vectors-2proj "$RUNNER_TEMP/v2"
+          cargo run --release --locked -p goose-vectors --bin goose-vectors -- ../spec/vectors-2proj
+          cargo run --release --locked -p goose-vectors --bin core-vectors -- ../spec/vectors-2proj
+          python3 -I tools/check_two_projects.py ../spec/vectors-2proj "$RUNNER_TEMP/v2-report.json"
+
+      # The Python reference's network tests, with every node process the Rust binary (node/pytest),
+      # then the slow mining tests: N10 (mining alone only while a peer answers) and N11 (a goose pool,
+      # two members and a miner alone as five processes).
+      - name: Network tests of the reference against the Rust node (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: .
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install pytest==9.1.1
+          chain3/native/build.sh
+          cargo build --release --locked -p goose-node --manifest-path node/Cargo.toml
+          cd chain3
+          GOOSENODE_BIN=../node/target/release/goosenode PYTHONPATH=../node/pytest \
+            "$RUNNER_TEMP/venv/bin/python" -m pytest -p goose_rust_node -q \
+            tests/nodenet/test_n_network.py tests/nodenet/test_n_main.py tests/nodenet/test_n_fixes_1201.py tests/nodenet/test_n_events.py \
+            tests/nodenet/test_n_pool_proc.py
+          GOOSENODE_BIN=../node/target/release/goosenode PYTHONPATH=../node/pytest \
+            "$RUNNER_TEMP/venv/bin/python" -m pytest -p goose_rust_node -q -m slow \
+            tests/nodenet/test_n_network.py::test_N10_a_mining_node_mines_only_while_a_peer_answers_or_it_runs_alone \
+            tests/nodenet/test_n_pool.py::test_N11_a_pool_two_members_and_a_miner_alone_as_processes
+
+      # The wallet core (goose-wallet) against Rust nodes: mining to a wallet, a send, a goose pool
+      # sign-in, and the key file's refusals.
+      - name: Wallet core end to end (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo build --release --locked -p goose-node -p goose-wallet
+          crates/goose-wallet/tests/e2e.sh target/release
+          # the wallet app's backend: a Mini wallet paid by a goose pool, a Full wallet's own node, a send
+          cargo test --release --locked -p goose-wallet-app --test flows -- --ignored
+          # footprint budgets (node/footprint.json): binary sizes and the wallets' peak memory at start
+          cargo build --release --locked -p goose-wallet-app -p goose-node -p goose-wallet
+          python3 tools/footprint.py target/release
+
+  # Clippy with every warning an error (audit G-18), on one pinned toolchain so a new Rust release can't
+  # turn the build red by itself; raise the version here on purpose. Linux only: the GUI crate needs WebKitGTK.
+  clippy:
+    name: clippy (Rust 1.97.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      # actions/checkout v4.2.2, pinned to its commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Webview libraries
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev
+      # Build cache as in the rust job (clippy's own, separate key). actions/cache v4.2.3, pinned to its commit.
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            node/target
+          key: clippy-1.97.0-${{ hashFiles('node/Cargo.lock', 'node/vendor/PINS') }}
+          restore-keys: clippy-1.97.0-
+      - name: Pinned toolchain with clippy
+        run: rustup toolchain install 1.97.0 --profile minimal --component clippy
+      - name: Clippy, warnings are errors
+        run: cargo +1.97.0 clippy --locked --workspace --all-targets -- -D warnings
+
+  # AddressSanitizer over goose-ffi's Rust, C (ML-DSA-44) and C++ (RandomX) code: the stand-in for Miri,
+  # which can't run code that calls C. Needs a nightly Rust, pinned to a date; the C and C++ libraries are
+  # built with the same sanitizer through CFLAGS/CXXFLAGS. Any sanitizer report fails the job.
+  asan:
+    name: AddressSanitizer (goose-ffi)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: node
+    env:
+      CFLAGS: -fsanitize=address -fno-omit-frame-pointer
+      CXXFLAGS: -fsanitize=address -fno-omit-frame-pointer
+      RUSTFLAGS: -Zsanitizer=address
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      # actions/checkout v4.2.2, pinned to its commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Pinned nightly toolchain
+        run: rustup toolchain install nightly-2026-11-01 --profile minimal
+      - name: goose-ffi tests under AddressSanitizer
+        run: cargo +nightly-2026-11-01 test --locked -p goose-ffi --target x86_64-unknown-linux-gnu --target-dir target/asan
+      - name: The C and C++ libraries were instrumented
+        shell: bash
+        run: |
+          for lib in libgoose_mldsa44.a librandomx.a; do
+            f=$(find target/asan -name "$lib" | head -1)
+            n=$(nm "$f" | grep -c __asan_ || true)
+            echo "$lib: $n sanitizer symbols"
+            [ "$n" -gt 0 ]
+          done
+
+  # The Python reference of the rules (chain3) and the three science fetchers.
+  reference:
+    name: Python reference and fetchers
+    runs-on: ubuntu-latest
+    timeout-minutes: 10      # a good run takes about 3 minutes; a hang now fails in 10, not 30 (issue 77)
+    steps:
+      # actions/checkout v4.2.2, pinned to its commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install pytest
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install pytest==9.1.1
+      - name: Build the ML-DSA-44 library from the pinned source
+        run: chain3/native/build.sh
+      - name: Build the RandomX library from the pinned source
+        run: chain3/native/build_randomx.sh
+      - name: Reference tests
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest chain3/tests -q --ignore=chain3/tests/nodenet'
+      - name: Test vectors are what the generator writes
+        run: |
+          python3 chain3/vecgen/gen.py --out "$RUNNER_TEMP/vectors"
+          diff -r -x README.md "$RUNNER_TEMP/vectors" spec/vectors
+          python3 chain3/vecgen/run.py spec/vectors
+      - name: Fetcher tests
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest fetchers/a/tests fetchers/b/tests fetchers/c/tests fetchers/tests -q'
+      - name: Release tool tests
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest node/tools/test_release_log.py node/tools/test_package_wallet.py -q'
+
+  # The release programs built twice in two folders must be byte for byte the same (node/tools/repro.sh).
+  reproducible:
+    name: Reproducible build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      # actions/checkout v4.2.2, pinned to its commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Webview libraries
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev
+      - name: Build twice and compare
+        run: node/tools/repro.sh

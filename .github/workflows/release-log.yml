@@ -1,0 +1,221 @@
+name: release-log
+
+# Every release of the Goose3 wallet goes in a public, append-only release log, and wallets install nothing
+# that is not in it (node/docs/RELEASES.md). The log tool's own tests run in ci.yml (Python reference job).
+#
+# This workflow is only the courier. Each line is signed on g's signing device (node/tools/release_log.py);
+# here it is checked against the whole log and against every file of the release (both programs, both .sig
+# files, GitHub's build record naming the release workflow at that tag, the tag on the default branch, the
+# program's own version), then appended to the `release-log` branch, which wallets read. It holds no key and
+# cannot make a line wallets accept.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A published release: append its release-log-entry.txt (leave empty when pasting a line)"
+        required: false
+      line:
+        description: "Or a signed withdraw or key line to append (release_log.py sign/attach writes it)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Before any release line goes in: every file of the release, where its tag points and who built it.
+  # Read-only (it runs the downloaded program, so it holds no write permission).
+  check:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.line == '')
+    # the system the Linux program is built on (goosecoin-wallet-release.yml), so its libraries load
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      skip: ${{ steps.get.outputs.skip }}
+    steps:
+      # the checking tool comes from the default branch, with its whole history (is the tag on it?)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: The ML-DSA-44 library the log tool uses, from the pinned source
+        run: chain3/native/build.sh
+
+      - name: Get every file of the release
+        id: get
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          [ -n "$TAG" ] || { echo "Give a tag or a line." >&2; exit 1; }
+          ASSETS=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if ! printf '%s\n' "$ASSETS" | grep -qx 'release-log-entry.txt'; then
+            case "$TAG" in
+              goosecoin-wallet-*)
+                # a wallet release without its line: no wallet would ever see it, so say so loudly
+                echo "::error::$TAG has no release-log-entry.txt: upload it, then run this workflow with the tag"
+                exit 1 ;;
+            esac
+            # any other release (not the wallet's) is not in this log
+            echo "No release-log-entry.txt on $TAG: nothing to append."
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/in"
+          ls -l "$RUNNER_TEMP/in"
+
+      - name: The tag's commit is on the default branch
+        if: steps.get.outputs.skip != '1'
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          MAIN: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          c=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$c" "origin/$MAIN" || { echo "::error::$TAG ($c) is not on $MAIN"; exit 1; }
+          echo "$TAG is $c, on $MAIN"
+          echo "COMMIT=$c" >> "$GITHUB_ENV"
+
+      - name: Every file against the line, the log, the manifest, SHA256SUMS.txt and both signatures
+        if: steps.get.outputs.skip != '1'
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          LOG="$RUNNER_TEMP/log"
+          mkdir -p "$LOG"
+          if git ls-remote --exit-code --heads "$URL" release-log > /dev/null; then
+            git fetch --quiet --no-tags origin release-log
+            git show FETCH_HEAD:goosecoin-wallet.log > "$LOG/goosecoin-wallet.log"
+          fi
+          # a dry run of the append on a copy: the same checks the append job makes again
+          python3 -I node/tools/release_log.py append "$LOG/goosecoin-wallet.log" "$RUNNER_TEMP/in/release-log-entry.txt" \
+            --dist "$RUNNER_TEMP/in" --tag "$TAG"
+
+      - name: GitHub's build record of every file names the release workflow at this tag and commit
+        if: steps.get.outputs.skip != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/in"
+          for f in $(cut -c67- SHA256SUMS.txt); do
+            echo "== $f"
+            gh attestation verify "./$f" -R "$GITHUB_REPOSITORY" --deny-self-hosted-runners \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/goosecoin-wallet-release.yml" \
+              --source-ref "refs/tags/$TAG" --source-digest "$COMMIT"
+          done
+
+      - name: The Linux program is the version the line names (audit U14)
+        if: steps.get.outputs.skip != '1'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-0
+          exe="$RUNNER_TEMP/prog/goosecoin-wallet"
+          mkdir -p "$RUNNER_TEMP/prog"
+          install -m 755 "$RUNNER_TEMP/in/goosecoin-wallet-linux-x86_64" "$exe"
+          ver=$(python3 -I -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().split(" ", 1)[1])["version"])' "$RUNNER_TEMP/in/release-log-entry.txt")
+          out=$(timeout 60 "$exe" --data "$RUNNER_TEMP/w0" --light --pool http://127.0.0.1:9 --check)
+          echo "$out"
+          echo "$out" | VER="$ver" python3 -I -c 'import json,os,sys; o=json.load(sys.stdin); sys.exit(0 if o["app"]["version"] == os.environ["VER"] else 1)' \
+            || { echo "::error::the Linux program does not say it is $ver"; exit 1; }
+
+  append:
+    needs: check
+    # a pasted line (withdraw or key) has no release to check; anything else needs every check above
+    if: >-
+      !cancelled() && needs.check.outputs.skip != '1' &&
+      (needs.check.result == 'success' ||
+       (needs.check.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.line != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # one append at a time, never two racing for the same line number (only this job: a queued append
+    # is never replaced by a test run)
+    concurrency:
+      group: release-log-append
+      cancel-in-progress: false
+    steps:
+      # the checking tool comes from the default branch, not from whatever commit a release was tagged at
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: The ML-DSA-44 library the log tool uses, from the pinned source
+        run: chain3/native/build.sh
+
+      - name: Get the signed line
+        id: get
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          LINE: ${{ inputs.line }}
+        run: |
+          IN="$RUNNER_TEMP/in"
+          mkdir -p "$IN"
+          if [ -n "$LINE" ]; then
+            printf '%s\n' "$LINE" > "$IN/release-log-entry.txt"
+            exit 0
+          fi
+          if [ -z "$TAG" ]; then
+            echo "Give a tag or a line." >&2
+            exit 1
+          fi
+          # every file again (the check job's copy is not trusted across jobs): append checks them all once more
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$IN"
+
+      - name: Check the line against the whole log and every file of the release, then append it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          LINE: ${{ inputs.line }}
+        run: |
+          set -euo pipefail
+          IN="$RUNNER_TEMP/in"
+          LOG="$RUNNER_TEMP/log"
+          gh auth setup-git     # git uses the job's token through gh; it is never written into a URL
+          URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$URL" release-log > /dev/null; then
+            git clone --quiet --single-branch --branch release-log "$URL" "$LOG"
+          else
+            # the first line ever: the branch starts empty, with a short README
+            git init --quiet -b release-log "$LOG"
+            git -C "$LOG" remote add origin "$URL"
+            cat > "$LOG/README.md" << 'EOF'
+          # The Goose3 wallet's release log
+
+          `goosecoin-wallet.log` lists every release of the wallet, one signed line each, in order. Wallets install
+          an update only when it is in this log, and by themselves only a day after they first saw it here. Lines
+          are only ever added at the end: a wallet that sees a line change or go stops updating.
+
+          Check it yourself: `python3 -I node/tools/release_log.py verify goosecoin-wallet.log` from a copy of
+          the main repository. The format and the rules: node/docs/RELEASES.md.
+          EOF
+          fi
+          ARGS=(append "$LOG/goosecoin-wallet.log" "$IN/release-log-entry.txt")
+          if [ -z "$LINE" ]; then
+            ARGS+=(--dist "$IN" --tag "$TAG")
+          fi
+          python3 -I node/tools/release_log.py "${ARGS[@]}"
+          python3 -I node/tools/release_log.py verify "$LOG/goosecoin-wallet.log"
+          git -C "$LOG" config user.name "goosecoin release log"
+          git -C "$LOG" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$LOG" add goosecoin-wallet.log README.md
+          git -C "$LOG" commit --quiet -m "Release log: line $(($(wc -l < "$LOG/goosecoin-wallet.log") - 1)) (${TAG:-pasted line})"
+          git -C "$LOG" push --quiet origin HEAD:release-log
+          echo "Appended. The log is at https://github.com/${GITHUB_REPOSITORY}/blob/release-log/goosecoin-wallet.log"

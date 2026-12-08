@@ -1,0 +1,518 @@
+//! The wallet's own updates (g's release key hardening, card 08:46 UTC 12-02), with the rules of
+//! [`goose_update`]: every release must be in the public release log, an automatic install waits 20 minutes
+//! from when this wallet first saw it (the person can click "Update now"), and what is installed is
+//! exactly the signed file. The new program is put in place, and the wallet restarts into it once it is
+//! idle: no send on its way, and not a password wallet that is open (a restart would lock it). Mining and
+//! science carry on as they were; science that was off stays off (crate::backend, `restart.json`).
+//!
+//! Only release builds update themselves (built with `GOOSE_UPDATES=on`). A build from source makes no
+//! update request at all. Requests go through the proxy setting like everything else (docs/RELEASES.md).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use goose_node::net::client::fetch_bytes;
+use goose_node::net::limits::NetLimits;
+use goose_update::{official, Checkpoint, Decision, Installed, Key, Log, Seen, Version};
+use serde_json::{json, Value};
+
+/// How often the wallet looks at the log (and the first look, this long after start). With the 20-minute wait,
+/// a published release is installed within the hour: the log append and GitHub's 5-minute cache (about 10
+/// minutes), one look to see it, the wait, one more look to install it.
+pub const CHECK_SECONDS: u64 = 10 * 60;
+pub const FIRST_CHECK_SECONDS: u64 = 120;
+/// "Check now" at most this often.
+pub const MANUAL_GAP_SECONDS: u64 = 60;
+
+/// This build updates itself only when the release build says so.
+pub fn enabled() -> bool {
+    option_env!("GOOSE_UPDATES") == Some("on")
+}
+
+/// Where the updates come from. [`Sources::official`] for the project's own builds; tests use their own.
+#[derive(Clone, Debug)]
+pub struct Sources {
+    pub log_url: String,
+    pub releases_url: String,
+    pub root_key: Box<Key>,
+    /// The only key that may sign a key move, when there is one.
+    pub recovery_key: Option<Box<Key>>,
+    pub log_name: String,
+    /// The manifest's file name on a release.
+    pub manifest: String,
+    pub package: Option<String>,
+    /// The log as this build knew it ([`official::CHECKPOINT`]).
+    pub checkpoint: Option<Checkpoint>,
+    /// Tests only: plain http to this computer. Otherwise every request (redirects too) is https to
+    /// github.com or *.githubusercontent.com.
+    pub local_test: bool,
+}
+
+impl Sources {
+    pub fn official() -> Sources {
+        Sources {
+            log_url: official::LOG_URL.into(),
+            releases_url: official::RELEASES_URL.into(),
+            root_key: Box::new(official::root_key().expect("the root key")),
+            recovery_key: official::recovery_key().map(Box::new),
+            log_name: official::LOG_NAME.into(),
+            manifest: official::MANIFEST.into(),
+            package: goose_update::platform_package().map(str::to_string),
+            checkpoint: official::checkpoint(),
+            local_test: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Status {
+    state: &'static str,
+    latest: Option<String>,
+    ready_at: Option<u64>,
+    note: String,
+    checked_at: Option<u64>,
+    withdrawn: bool,
+    /// "Update now" may install the waiting version (not while a key move is less than a week old).
+    hand_ok: bool,
+}
+
+pub struct Updater {
+    dir: PathBuf,
+    src: Sources,
+    exe: Option<PathBuf>,
+    current: Version,
+    on: bool,
+    st: Mutex<Status>,
+    busy: AtomicBool,
+    last: AtomicU64,
+    changed: AtomicBool,
+    /// "Update now" was clicked for this version.
+    by_hand: Mutex<Option<String>>,
+    /// The version put in place this run (it starts next time): never downloaded twice.
+    installed: Mutex<Option<Version>>,
+    /// When this run started (ms): a check after an install counts only for a run started after it.
+    started_ms: u64,
+}
+
+/// A lock that a panic elsewhere never poisons for good (as backend.rs does).
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now() -> u64 {
+    now_ms() / 1000
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The bounds for update downloads: slower links (a proxy, Tor) get minutes, not seconds.
+fn limits() -> NetLimits {
+    NetLimits {
+        client_head_seconds: 20.0,
+        client_body_seconds: 300.0,
+        client_total_seconds: 600.0,
+        ..NetLimits::default()
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "127.0.0.1" || host == "localhost"
+}
+
+/// The hosts update requests may reach (redirects included): GitHub's pages and its file hosts.
+fn github_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "github.com" || (h.ends_with(".githubusercontent.com") && h.len() > ".githubusercontent.com".len())
+}
+
+/// `https://host[:port]/path` to GitHub (with `local_test`: plain http to this computer only).
+fn split(url: &str, local_test: bool) -> Result<(String, String, u16, String), String> {
+    let (scheme, rest) = url.split_once("://").ok_or("not an address")?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+            (h.to_string(), p.parse::<u16>().map_err(|_| "a bad port")?)
+        }
+        _ => (hostport.to_string(), if scheme == "https" { 443 } else { 80 }),
+    };
+    let host_ok = !host.is_empty() && host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c));
+    let path_ok = path.len() <= 4096 && path.bytes().all(|c| c.is_ascii_graphic());
+    if !host_ok || !path_ok {
+        return Err("not an address the wallet fetches".into());
+    }
+    match scheme {
+        "https" if github_host(&host) && port == 443 => {}
+        "http" if local_test && is_loopback(&host) => {}
+        "https" | "http" => return Err(format!("updates come only from GitHub over https, not {host}")),
+        _ => return Err("updates come only over https".into()),
+    }
+    Ok((scheme.to_string(), host, port, path.to_string()))
+}
+
+/// One file, following at most 5 redirects (release downloads redirect to GitHub's file host).
+pub fn get(url: &str, max: usize, local_test: bool) -> Result<Vec<u8>, String> {
+    let lim = limits();
+    let mut url = url.to_string();
+    for _ in 0..6 {
+        let (scheme, host, port, path) = split(&url, local_test)?;
+        let (status, body, location) = fetch_bytes(&scheme, &host, port, &path, max, &lim)
+            .map_err(|e| format!("{host}: {} {}", e.kind, e.detail))?;
+        if let Some(l) = location {
+            url = if l.starts_with('/') {
+                format!("{scheme}://{host}:{port}{l}")
+            } else {
+                l
+            };
+            continue;
+        }
+        if status != 200 {
+            return Err(format!("{host} answered {status}"));
+        }
+        return Ok(body);
+    }
+    Err("too many redirects".into())
+}
+
+impl Updater {
+    pub fn new(dir: PathBuf, src: Sources, exe: Option<PathBuf>, current: &str, on: bool) -> Arc<Updater> {
+        let current = Version::parse(current).unwrap_or(Version(0, 0, 0));
+        // a build without a real version number (0.0.0) never updates itself, nor does one built without
+        // GOOSE_UPDATES=on (a plain `cargo build`)
+        let on = on && src.package.is_some() && exe.is_some() && current != Version(0, 0, 0);
+        if on {
+            if let Some(e) = &exe {
+                goose_update::clean_old(e);
+            }
+        }
+        let note = if on {
+            ""
+        } else {
+            "This build does not update itself: a new version is a download from the project's release page."
+        };
+        Arc::new(Updater {
+            dir,
+            src,
+            exe,
+            current,
+            on,
+            st: Mutex::new(Status {
+                state: if on { "not checked yet" } else { "off" },
+                latest: None,
+                ready_at: None,
+                note: note.into(),
+                checked_at: None,
+                withdrawn: false,
+                hand_ok: false,
+            }),
+            busy: AtomicBool::new(false),
+            // the first look a little after start, not during it
+            last: AtomicU64::new(now().saturating_sub(CHECK_SECONDS) + FIRST_CHECK_SECONDS),
+            changed: AtomicBool::new(false),
+            by_hand: Mutex::new(None),
+            installed: Mutex::new(None),
+            started_ms: now_ms(),
+        })
+    }
+
+    /// `update.check`'s answer.
+    pub fn status(&self) -> Value {
+        let s = lock(&self.st).clone();
+        json!({"version": self.current.to_string(), "state": s.state, "latest": s.latest, "ready_at": s.ready_at,
+               "note": s.note, "checked_at": s.checked_at, "withdrawn": s.withdrawn,
+               "update_now": s.state == "waiting" && s.hand_ok})
+    }
+
+    /// A new version was put in place by this run: the wallet restarts into it when it is idle
+    /// ([`crate::backend::Backend::restart_due`]).
+    pub fn restart_wanted(&self) -> bool {
+        self.on && lock(&self.installed).is_some()
+    }
+
+    /// The program this run started from, where an update is put: what a restart starts.
+    pub fn program(&self) -> Option<PathBuf> {
+        self.exe.clone()
+    }
+
+    /// True once after the status changed (the backend sends the `update` event).
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    fn set(&self, f: impl FnOnce(&mut Status)) {
+        let mut s = lock(&self.st);
+        let before = s.clone();
+        f(&mut s);
+        if *s != before {
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+
+    /// From the backend's tick: a look at the log every 10 minutes, in the background.
+    pub fn tick(self: &Arc<Self>) {
+        if self.on && now() >= self.last.load(Ordering::Acquire) + CHECK_SECONDS {
+            self.start(false);
+        }
+    }
+
+    /// `update.check`: look now (at most once a minute), answer with what is known so far.
+    pub fn check_now(self: &Arc<Self>) -> Value {
+        if self.on && now() >= self.last.load(Ordering::Acquire) + MANUAL_GAP_SECONDS {
+            self.start(false);
+        }
+        self.status()
+    }
+
+    /// `update.now`: the person clicked "Update now": install the newest release without the 20-minute wait.
+    pub fn install_now(self: &Arc<Self>) -> Result<Value, String> {
+        if !self.on {
+            return Err(lock(&self.st).note.clone());
+        }
+        if self.busy.load(Ordering::Acquire) {
+            return Err("the wallet is looking for updates right now: try again in a moment".into());
+        }
+        let (latest, waiting, hand_ok) = {
+            let s = lock(&self.st);
+            (s.latest.clone(), s.state == "waiting", s.hand_ok)
+        };
+        if waiting && !hand_ok {
+            return Err(
+                "the release key moved less than a week ago: this version installs by itself when the week is over"
+                    .into(),
+            );
+        }
+        if latest.is_some() && latest == lock(&self.installed).map(|v| v.to_string()) {
+            return Err("that version is already installed: the wallet restarts into it when no send is on its way".into());
+        }
+        match latest {
+            Some(v) => *lock(&self.by_hand) = Some(v),
+            None => return Err("there is no newer version to install".into()),
+        }
+        self.start(true);
+        Ok(self.status())
+    }
+
+    fn start(self: &Arc<Self>, by_hand: bool) {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last.store(now(), Ordering::Release);
+        self.set(|s| s.state = "checking");
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let r = me.run(by_hand, now());
+            me.set(|s| {
+                s.checked_at = Some(now());
+                if let Err(e) = r {
+                    let (state, note) = e;
+                    s.state = state;
+                    s.note = note;
+                }
+            });
+            me.busy.store(false, Ordering::Release);
+        });
+    }
+
+    /// One look at the log, and an install when the rules say so. Runs on its own thread.
+    pub fn run(&self, by_hand: bool, t: u64) -> Result<(), (&'static str, String)> {
+        let offline = |e: String| ("offline", format!("Could not reach the release log: {e}"));
+        let refused = |e: String| ("refused", format!("Updates are stopped: {e}"));
+        let local = self.src.local_test;
+        let text = get(&self.src.log_url, goose_update::MAX_LOG_BYTES, local).map_err(offline)?;
+        let log = Log::parse(
+            &text,
+            &self.src.root_key,
+            self.src.recovery_key.as_deref(),
+            &self.src.log_name,
+        )
+        .map_err(refused)?;
+        let file = self.dir.join("update.json");
+        // what this wallet saw before: a file that is there but unreadable stops updates (forgetting it
+        // would accept a rewritten log); only a missing file is a fresh start
+        let mut seen = match std::fs::read(&file) {
+            Ok(b) => Seen::from_bytes(&b).map_err(|e| {
+                (
+                    "refused",
+                    format!(
+                        "Updates are stopped: {e} ({}). Delete that file to start again.",
+                        file.display()
+                    ),
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seen::default(),
+            Err(e) => return Err(("failed", format!("cannot read {}: {e}", file.display()))),
+        };
+        seen.take_in(&log, t, self.src.checkpoint.as_ref()).map_err(refused)?;
+        // the first look after an install: the program now running must be the version put in place (not
+        // in the run that installed it, which keeps running the old program)
+        let program = self.exe.as_ref().map(|e| e.display().to_string()).unwrap_or_default();
+        let not_again = match (*lock(&self.installed), &self.exe) {
+            (None, Some(exe)) => seen.installed_mismatch(self.current, &program, self.started_ms, || {
+                std::fs::read(exe).ok().map(|b| goose_update::sha256(&b))
+            }),
+            _ => None,
+        };
+        let save = |seen: &Seen| {
+            goose_update::save(
+                &file,
+                (serde_json::to_string_pretty(&seen.to_json()).unwrap() + "\n").as_bytes(),
+            )
+        };
+        save(&seen).map_err(|e| ("failed", e))?;
+        let withdrawn = log.withdrawn(self.current).is_some();
+        let wanted = if by_hand { lock(&self.by_hand).take() } else { None };
+        let d = goose_update::decide(&log, &seen, self.current, t, by_hand);
+        let named = match &d {
+            Decision::UpToDate => None,
+            Decision::Waiting { release, .. } | Decision::Install { release, .. } => Some(release.version),
+        };
+        if let Some(x) = not_again.filter(|x| named == Some(*x)) {
+            return Err((
+                "refused",
+                format!(
+                    "Version {x} was installed, but the program that started next says it is version {}: that release does not hold the program it names. The wallet will not install {x} again and waits for a newer version.",
+                    self.current
+                ),
+            ));
+        }
+        let release = match d {
+            Decision::UpToDate => {
+                self.set(|s| {
+                    *s = Status {
+                        state: "up to date",
+                        latest: None,
+                        ready_at: None,
+                        note: String::new(),
+                        checked_at: s.checked_at,
+                        withdrawn,
+                        hand_ok: false,
+                    };
+                    if withdrawn {
+                        s.note = "This version was withdrawn in the release log; no newer one is out yet.".into();
+                    }
+                });
+                return Ok(());
+            }
+            Decision::Waiting {
+                release,
+                ready_at,
+                hand_ok,
+            } => {
+                let v = release.version.to_string();
+                let note = if hand_ok {
+                    format!("Version {v} is in the public release log. It installs by itself 20 minutes after this wallet first saw it, or now if you click Update now.")
+                } else {
+                    format!("Version {v} is signed by a new release key. After a key move every wallet waits a week before installing, so people have time to check the move was real.")
+                };
+                self.set(|s| {
+                    *s = Status {
+                        state: "waiting",
+                        latest: Some(v.clone()),
+                        ready_at: Some(ready_at),
+                        note,
+                        checked_at: s.checked_at,
+                        withdrawn,
+                        hand_ok,
+                    }
+                });
+                return Ok(());
+            }
+            Decision::Install { release, .. } => release,
+        };
+        let v = release.version.to_string();
+        if *lock(&self.installed) == Some(release.version) {
+            self.set(|s| {
+                s.state = "installed";
+                s.latest = Some(v.clone());
+                s.ready_at = None;
+                s.note = format!("Version {v} is installed and checked. The wallet restarts into it when no send is on its way (mining and science carry on as they were).");
+            });
+            return Ok(());
+        }
+        // "Update now" installs only the version the person saw on the screen
+        if by_hand && wanted.as_deref() != Some(v.as_str()) {
+            self.set(|s| {
+                s.state = "waiting";
+                s.latest = Some(v.clone());
+                s.note = format!("The newest version is now {v}: look, then click Update now again.");
+            });
+            return Ok(());
+        }
+        self.set(|s| {
+            s.state = "installing";
+            s.latest = Some(v.clone());
+            s.withdrawn = withdrawn;
+        });
+        let fail = |e: String| ("failed", format!("Version {v} was not installed: {e}"));
+        // a program folder the wallet cannot write (a system install) is found before any download
+        let exe = self.exe.as_ref().ok_or_else(|| fail("no program path".into()))?;
+        goose_update::can_install(exe).map_err(|e| fail(format!("{e}. Download it from the release page instead.")))?;
+        let base = format!("{}{}/", self.src.releases_url, release.tag);
+        let m = &self.src.manifest;
+        let man = get(&format!("{base}{m}"), goose_update::MAX_MANIFEST_BYTES, local).map_err(&fail)?;
+        let sig = get(&format!("{base}{m}.sig"), goose_update::MAX_SIG_FILE_BYTES, local).map_err(&fail)?;
+        let pkg = self.src.package.as_deref().unwrap_or_default();
+        let p = goose_update::check_manifest(&man, &sig, &release, pkg, &self.src.releases_url).map_err(refused)?;
+        let bytes = get(&p.url, p.size as usize, local).map_err(&fail)?;
+        goose_update::check_package(&bytes, &p).map_err(refused)?;
+        goose_update::install(exe, &bytes).map_err(&fail)?;
+        *lock(&self.installed) = Some(release.version);
+        // checked at the next start's first look; a failed write only loses that check
+        seen.installed = Some(Installed {
+            version: release.version,
+            program,
+            sha256: goose_update::sha256(&bytes),
+            at_ms: now_ms(),
+        });
+        let _ = save(&seen);
+        self.set(|s| {
+            s.state = "installed";
+            s.ready_at = None;
+            s.note = format!("Version {v} is installed and checked. The wallet restarts into it when no send is on its way (mining and science carry on as they were).");
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses() {
+        assert_eq!(
+            split("https://github.com/4gary/goose3/releases/download/t/f", false).unwrap(),
+            (
+                "https".into(),
+                "github.com".into(),
+                443,
+                "/4gary/goose3/releases/download/t/f".into()
+            )
+        );
+        assert_eq!(split("http://127.0.0.1:8080/x", true).unwrap().2, 8080);
+        assert!(split("https://release-assets.githubusercontent.com/a?b=c", false).is_ok());
+        for bad in [
+            "http://127.0.0.1:8080/x",
+            "http://github.com/x",
+            "https://github.com:8443/x",
+            "https://evil.example/x",
+            "https://githubusercontent.com.evil.example/x",
+            "https://.githubusercontent.com/x",
+            "ftp://a/b",
+            "https://a b/c",
+            "https://user@host/x",
+            "https://h/a b",
+            "github.com/x",
+        ] {
+            assert!(split(bad, false).is_err(), "{bad}");
+        }
+    }
+}

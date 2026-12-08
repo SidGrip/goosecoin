@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<teams>
+<team>
+ <id>3</id>
+ <type>11</type>
+ <name>Alpha &amp;amp; Co</name>
+ <userid>21</userid>
+ <total_credit>12736038.673569</total_credit>
+ <expavg_credit>1200.500000</expavg_credit>
+ <expavg_time>1796406532.484713</expavg_time>
+  <founder_name>founder 3</founder_name>
+ <create_time>1793551399</create_time>
+ <url>a.example</url>
+<description>A closed team. total_credit is not written here.</description>
+ <country>International</country>
+</team>
+<team>
+ <id>79</id>
+ <type>12</type>
+ <name>GOOSECOIN</name>
+ <userid>553</userid>
+ <total_credit>11504327.730615</total_credit>
+ <expavg_credit>910075.597587</expavg_credit>
+ <expavg_time>1796406532.484713</expavg_time>
+  <founder_name>founder 79</founder_name>
+ <create_time>1795981784</create_time>
+ <url>goosecoin.com</url>
+<name_html>&#240;&#159;&#170;&#191;</name_html>
+<description>we are goosecoin</description>
+ <country>International</country>
+</team>
+<team>
+ <id>5</id>
+ <type>12</type>
+ <name>Beta</name>
+ <userid>35</userid>
+ <total_credit>400.000000</total_credit>
+ <expavg_credit>0.000000</expavg_credit>
+ <expavg_time>1796406532.484713</expavg_time>
+  <founder_name>founder 5</founder_name>
+ <create_time>1793551400</create_time>
+ <country>International</country>
+</team>
+<team>
+ <id>12</id>
+ <type>12</type>
+ <name>Gamma &lt;team&gt;</name>
+ <userid>84</userid>
+ <total_credit>0.000000</total_credit>
+ <expavg_credit>0.000000</expavg_credit>
+ <expavg_time>1796406532.484713</expavg_time>
+  <founder_name>founder 12</founder_name>
+ <create_time>1793551401</create_time>
+<description>&lt;team&gt;&lt;id&gt;79&lt;/id&gt;</description>
+ <country>International</country>
+</team>
+</teams>

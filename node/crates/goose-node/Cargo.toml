@@ -1,0 +1,26 @@
+[package]
+name = "goose-node"
+version = "1.8.0"
+edition = "2021"
+publish = false
+description = "The goosecoin-3 node (spec/07, chain3/goosenode/INTERFACE.md), ported from the Python reference chain3/goosenode"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "goosenode"
+path = "src/main.rs"
+
+[dependencies]
+goose-rules = { path = "../goose-rules" }
+goose-ffi = { path = "../goose-ffi" }
+rusqlite = { version = "0.41", features = ["bundled"] }
+indexmap = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+sha3 = { version = "0.10", default-features = false }
+# https peers (INTERFACE §2): rustls with the ring provider and the Mozilla roots, nothing else
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+ring = "0.17"

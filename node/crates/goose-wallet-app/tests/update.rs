@@ -1,0 +1,247 @@
+//! The wallet's update flow end to end against a small web server on this computer: the release log,
+//! the day's wait, "Update now", the manifest and the program behind a redirect (as GitHub does), the
+//! swap of the program file, and the refusals (a rewritten log, a changed download).
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+use goose_update::{hex, sha256, signed_bytes, Hash, Key, CONTEXT};
+use goose_wallet_app::update::{Sources, Updater};
+use goose_ffi::mldsa44;
+use serde_json::{json, Value};
+
+type Files = Arc<Mutex<HashMap<String, (u16, Vec<u8>, Option<String>)>>>;
+
+/// A web server: path -> (status, body, Location).
+fn serve() -> (String, Files) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let files: Files = Arc::new(Mutex::new(HashMap::new()));
+    let f = files.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = vec![0u8; 8192];
+            let mut got = 0;
+            while !buf[..got].windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf[got..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            let req = String::from_utf8_lossy(&buf[..got]).to_string();
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (st, body, loc) = f
+                .lock()
+                .unwrap()
+                .get(&path)
+                .cloned()
+                .unwrap_or((404, b"no".to_vec(), None));
+            let mut head = format!(
+                "HTTP/1.1 {st} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(l) = loc {
+                head.push_str(&format!("Location: {l}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body);
+        }
+    });
+    (base, files)
+}
+
+struct Signer(mldsa44::PublicKey, mldsa44::SecretKey);
+
+impl Signer {
+    fn new(tag: &[u8]) -> Signer {
+        let (pk, sk) = mldsa44::keypair_from_seed(&sha256(tag));
+        Signer(pk, sk)
+    }
+    fn key(&self) -> Key {
+        self.0 .0
+    }
+    fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        mldsa44::sign(&self.1, msg, CONTEXT, &[0; 32]).0.to_vec()
+    }
+}
+
+fn release_line(s: &Signer, n: usize, prev: &Hash, ver: &str, manifest: &[u8]) -> String {
+    let e = json!({"kind": "release", "log": "goosecoin-wallet", "manifest_sha256": hex(&sha256(manifest)), "n": n,
+        "prev": hex(prev), "sums_sha256": hex(&[2; 32]), "tag": format!("goosecoin-wallet-{ver}"), "time": 1_800_000_000u64, "version": ver});
+    let body = serde_json::to_string(&e).unwrap();
+    format!("{} {body}", hex(&s.sign(&signed_bytes(&body))))
+}
+
+fn manifest(base: &str, ver: &str, prog: &[u8]) -> Vec<u8> {
+    let tag = format!("goosecoin-wallet-{ver}");
+    serde_json::to_vec_pretty(&json!({"version": ver, "tag": tag, "chains": {}, "published": "x",
+        "packages": {"goosecoin-wallet-test": {"file": "goosecoin-wallet-test", "size": prog.len(), "sha256": hex(&sha256(prog)),
+        "url": format!("{base}/dl/{tag}/goosecoin-wallet-test")}}}))
+    .unwrap()
+}
+
+fn wait_done(u: &Arc<Updater>) -> Value {
+    for _ in 0..400 {
+        let s = u.status();
+        if !["checking", "installing", "not checked yet"].contains(&s["state"].as_str().unwrap()) {
+            return s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("the update check did not finish: {}", u.status());
+}
+
+#[test]
+fn the_update_flow() {
+    let signer = Signer::new(b"app update test key");
+    let (base, files) = serve();
+    let dir = std::env::temp_dir().join(format!("goose-app-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("goosecoin-wallet");
+    std::fs::write(&exe, b"program 1.0.0").unwrap();
+    let src = Sources {
+        log_url: format!("{base}/log"),
+        releases_url: format!("{base}/dl/"),
+        root_key: Box::new(signer.key()),
+        recovery_key: None,
+        log_name: "goosecoin-wallet".into(),
+        manifest: "goosecoin-wallet-manifest.json".into(),
+        package: Some("goosecoin-wallet-test".into()),
+        checkpoint: None,
+        local_test: true,
+    };
+    // the log has 1.0.1; the program sits behind a redirect, like GitHub's downloads
+    let prog = b"program 1.0.1".to_vec();
+    let man = manifest(&base, "1.0.1", &prog);
+    let line = release_line(&signer, 0, &[0; 32], "1.0.1", &man);
+    {
+        let mut f = files.lock().unwrap();
+        f.insert("/log".into(), (200, format!("{line}\n").into_bytes(), None));
+        f.insert(
+            "/dl/goosecoin-wallet-1.0.1/goosecoin-wallet-manifest.json".into(),
+            (200, man.clone(), None),
+        );
+        f.insert(
+            "/dl/goosecoin-wallet-1.0.1/goosecoin-wallet-manifest.json.sig".into(),
+            (200, hex(&signer.sign(&man)).into_bytes(), None),
+        );
+        f.insert(
+            "/dl/goosecoin-wallet-1.0.1/goosecoin-wallet-test".into(),
+            (302, vec![], Some(format!("{base}/files/p101"))),
+        );
+        f.insert("/files/p101".into(), (200, prog.clone(), None));
+    }
+
+    // a build that does not update itself makes no request and says so; nor does a 0.0.0 build
+    let off = Updater::new(dir.clone(), src.clone(), Some(exe.clone()), "1.0.0", false);
+    assert_eq!(off.check_now()["state"], "off");
+    assert!(off.install_now().is_err());
+    let dev = Updater::new(dir.clone(), src.clone(), Some(exe.clone()), "0.0.0", true);
+    assert_eq!(dev.check_now()["state"], "off");
+    // the official sources never use plain http, even to this computer
+    let mut strict = src.clone();
+    strict.local_test = false;
+    let e = Updater::new(dir.join("strict"), strict, Some(exe.clone()), "1.0.0", true)
+        .run(false, 0)
+        .unwrap_err();
+    assert_eq!(e.0, "offline", "{e:?}");
+
+    let u = Updater::new(dir.clone(), src.clone(), Some(exe.clone()), "1.0.0", true);
+    // a second copy of the same program and data folder, started now (before the install below)
+    let early = Updater::new(dir.clone(), src.clone(), Some(exe.clone()), "1.0.0", true);
+    // first look: 1.0.1 waits a day
+    u.check_now();
+    let s = wait_done(&u);
+    assert_eq!(s["state"], "waiting", "{s}");
+    assert_eq!(s["latest"], "1.0.1");
+    assert_eq!(s["update_now"], true);
+    let ready = s["ready_at"].as_u64().unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("update.json")).unwrap()).unwrap();
+    assert_eq!(
+        ready,
+        saved["first_seen"]["1.0.1"].as_u64().unwrap() + goose_update::DELAY_SECONDS
+    );
+    assert_eq!(
+        std::fs::read(&exe).unwrap(),
+        b"program 1.0.0",
+        "nothing installed during the wait"
+    );
+
+    // a day later (the clock passed in), it installs by itself, checked, through the redirect
+    u.run(false, ready).unwrap();
+    assert_eq!(u.status()["state"], "installed");
+    assert_eq!(std::fs::read(&exe).unwrap(), prog);
+    // the same run looks again: still the old program running, nothing to say and nothing downloaded twice
+    u.run(false, ready + 60).unwrap();
+    assert_eq!(u.status()["state"], "installed");
+
+    // the next start: the program that was put in place says it is still 1.0.0 (a release holding an older
+    // program): the wallet says so and never installs 1.0.1 again
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let again = Updater::new(dir.clone(), src.clone(), Some(exe.clone()), "1.0.0", true);
+    let e = again.run(false, ready + 120).unwrap_err();
+    assert_eq!(e.0, "refused", "{e:?}");
+    assert!(e.1.contains("will not install 1.0.1 again"), "{}", e.1);
+    assert_eq!(std::fs::read(&exe).unwrap(), prog);
+    // the copy started before the install says nothing of the kind
+    let e = early.run(false, ready + 130);
+    assert!(e.as_ref().is_ok_and(|_| early.status()["state"] != "refused"), "{e:?}");
+    // a start of the real 1.0.1 is up to date and forgets the record
+    let good = Updater::new(dir.clone(), src.clone(), Some(exe.clone()), "1.0.1", true);
+    good.run(false, ready + 180).unwrap();
+    assert_eq!(good.status()["state"], "up to date");
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("update.json")).unwrap()).unwrap();
+    assert!(saved.get("installed").is_none(), "{saved}");
+
+    // a second wallet: the person clicks "Update now", but the download was changed: refused, nothing swapped
+    std::fs::write(&exe, b"program 1.0.0").unwrap();
+    let dir2 = dir.join("w2");
+    std::fs::create_dir_all(&dir2).unwrap();
+    files
+        .lock()
+        .unwrap()
+        .insert("/files/p101".into(), (200, b"program 1.0.1 changed".to_vec(), None));
+    let u2 = Updater::new(dir2.clone(), src.clone(), Some(exe.clone()), "1.0.0", true);
+    u2.check_now();
+    assert_eq!(wait_done(&u2)["state"], "waiting");
+    u2.install_now().unwrap();
+    let s = wait_done(&u2);
+    assert!(["refused", "failed"].contains(&s["state"].as_str().unwrap()), "{s}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"program 1.0.0");
+
+    // the log is rewritten (its only line replaced by another validly signed line): updates stop
+    let man2 = manifest(&base, "1.0.2", b"other");
+    let other = release_line(&signer, 0, &[0; 32], "1.0.2", &man2);
+    files
+        .lock()
+        .unwrap()
+        .insert("/log".into(), (200, format!("{other}\n").into_bytes(), None));
+    let e = u2.run(true, ready).unwrap_err();
+    assert_eq!(e.0, "refused");
+    assert!(e.1.contains("rewritten"), "{}", e.1);
+    // a damaged memory of the log stops updates instead of starting fresh
+    std::fs::write(dir2.join("update.json"), b"{broken").unwrap();
+    let e = u2.run(false, ready).unwrap_err();
+    assert_eq!(e.0, "refused");
+    assert!(e.1.contains("update.json"), "{}", e.1);
+
+    // a log signed by another key: refused
+    let stranger = Signer::new(b"someone else");
+    let fake = release_line(&stranger, 0, &[0; 32], "9.0.0", &man);
+    files
+        .lock()
+        .unwrap()
+        .insert("/log".into(), (200, format!("{fake}\n").into_bytes(), None));
+    let dir3 = dir.join("w3");
+    std::fs::create_dir_all(&dir3).unwrap();
+    let u3 = Updater::new(dir3, src, Some(exe.clone()), "1.0.0", true);
+    let e = u3.run(false, ready).unwrap_err();
+    assert_eq!(e.0, "refused");
+    assert!(e.1.contains("signature"), "{}", e.1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

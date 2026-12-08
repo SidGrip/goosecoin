@@ -1,0 +1,1645 @@
+//! The backend without any node: the wallet file, the settings and GPU science's switch (which
+//! nothing overrides). Fast; runs in every CI job.
+
+use serde_json::{json, Value};
+
+use goose_wallet_app::backend::{Backend, Config, Edition};
+
+/// A test never touches the GPU mode of a real BOINC on the PC that runs it: the science look goes to a
+/// port nothing answers on.
+fn quiet(b: std::sync::Arc<Backend>) -> std::sync::Arc<Backend> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    b.set_science_port(l.local_addr().unwrap().port());
+    drop(l);
+    b
+}
+
+fn mini(dir: &std::path::Path) -> std::sync::Arc<Backend> {
+    quiet(Backend::open(Config {
+        edition: Some(Edition::Mini),
+        data: dir.to_path_buf(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: Some("http://127.0.0.1:9".into()), // nothing answers there
+        allow_private_peers: false,
+    })
+    .unwrap())
+}
+
+#[test]
+fn settings_science_and_the_wallet_file_without_a_node() {
+    let dir = std::env::temp_dir().join(format!("goose-app-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(
+        (
+            s["ok"].as_bool(),
+            s["pause_on_battery"].as_bool(),
+            s["temp_limit_c"].as_u64()
+        ),
+        (Some(true), Some(true), Some(80))
+    );
+    assert_eq!(b.call("science.set", &json!({"gpu": "off"}))["gpu"], "off");
+    assert_eq!(
+        b.call("science.set", &json!({"gpu": "on", "pause_hours": 2}))["gpu"],
+        "paused"
+    );
+    assert!(b.call("science.set", &json!({"temp_limit_c": 120}))["ok"] == Value::Bool(false));
+    assert_eq!(
+        b.call("science.set", &json!({"pause_hours": 0, "temp_limit_c": 70}))["temp_limit_c"],
+        70
+    );
+    assert!(b.call("settings.set", &json!({"proxy": "socks5://127.0.0.1:9050"}))["ok"] == Value::Bool(true));
+    assert!(b.call("settings.set", &json!({"proxy": "nope"}))["ok"] == Value::Bool(false));
+    b.call("settings.set", &json!({"proxy": ""}));
+    assert!(b.call("no.such", &json!({}))["error"]
+        .as_str()
+        .unwrap()
+        .contains("not a command"));
+    assert!(b.call("app.open_link", &json!({"url": "https://example.com"}))["ok"] == Value::Bool(false));
+    // a wallet without a node: create, then the settings survive a restart and the GPU stays off
+    let made = b.call("settings.set", &json!({"start_mining": false}));
+    assert_eq!(made["start_mining"], false);
+    assert_eq!(made["mining_toasts"], false, "mining toasts are off for a new wallet");
+    let made = b.call("settings.set", &json!({"mining_toasts": true}));
+    assert_eq!(made["mining_toasts"], true);
+    assert!(b.call("settings.set", &json!({"mining_toasts": "yes"}))["ok"] == Value::Bool(false));
+    b.call("settings.set", &json!({"mining_toasts": false}));
+    let w = b.call("wallet.create", &json!({"password": null, "passphrase": null}));
+    assert!(w["warnings"][0].as_str().unwrap().contains("No password"), "{w}");
+    assert!(b.call("wallet.create", &json!({}))["error"]
+        .as_str()
+        .unwrap()
+        .contains("already"));
+    b.call("science.set", &json!({"gpu": "off"}));
+    b.close();
+    drop(b);
+    let b = mini(&dir);
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "locked");
+    assert_eq!(b.call("science.status", &json!({}))["gpu"], "off");
+    assert_eq!(
+        b.call("wallet.unlock", &json!({"password": null}))["address"],
+        w["address"]
+    );
+    assert!(b.call("wallet.balance", &json!({}))["error"]
+        .as_str()
+        .unwrap()
+        .contains("did not answer"));
+    // goose1 only: the hex form of an address has no checksum
+    let hex = goose_rules::codec::to_hex(&goose_wallet::addr::decode(w["address"].as_str().unwrap()).unwrap());
+    assert_eq!(
+        b.call("wallet.check_address", &json!({"to": hex}))["error"],
+        "a GOOSE address starts with goose1"
+    );
+    assert_eq!(b.call("wallet.check_address", &json!({"to": w["address"]}))["address"], w["address"]);
+    // a send to yourself is refused before anything is asked of a node (the chain refuses it: E_TX_ADDR)
+    assert_eq!(b.call("wallet.check_address", &json!({"to": w["address"]}))["own"], true);
+    for call in ["wallet.quote", "wallet.send"] {
+        let r = b.call(call, &json!({"to": w["address"], "amount": "1"}));
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("own address")), "{call}: {r}");
+    }
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // a Mini wallet's pool over plain http must be this computer
+    let dir2 = std::env::temp_dir().join(format!("goose-app-settings2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::create_dir_all(&dir2).unwrap();
+    let b = quiet(Backend::open(Config {
+        edition: Some(Edition::Mini),
+        data: dir2.clone(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: Some("http://pool.example:8470".into()),
+        allow_private_peers: false,
+    })
+    .unwrap());
+    b.call("wallet.create", &json!({"password": null, "passphrase": null}));
+    assert!(b.call("wallet.balance", &json!({}))["error"]
+        .as_str()
+        .unwrap()
+        .contains("https://"));
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn kessler_link_asks_and_explains_without_a_node() {
+    let dir = std::env::temp_dir().join(format!("goose-app-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(b.call("science.link", &json!({"user_id": 4242}))["code"], "no_wallet");
+    let s = b.call("science.status", &json!({}));
+    assert_eq!((s["link"].as_str(), s["code"].is_null()), (Some("none"), true), "{s}");
+    let made = b.call("wallet.create", &json!({"password": null}));
+    assert_eq!(made["ok"], Value::Bool(true), "{made}");
+    let s = b.call("science.status", &json!({}));
+    let code = s["code"].as_str().unwrap().to_string();
+    assert!(code.starts_with("[goose:") && code.ends_with(']') && code.len() == 24, "{s}");
+    assert!(s["link_note"].as_str().unwrap().contains(&code), "{s}");
+    assert_eq!(s["linked"], Value::Bool(false));
+    for bad in [json!(0), json!(-1), json!("abc"), json!(5_000_000_000u64)] {
+        assert_eq!(b.call("science.link", &json!({"user_id": bad}))["ok"], Value::Bool(false), "{bad}");
+    }
+    let s = b.call("science.link", &json!({"user_id": "4242"}));
+    assert_eq!((s["link"].as_str(), s["user"].as_str()), (Some("waiting for the code"), Some("4242")), "{s}");
+    assert!(s["link_note"].as_str().unwrap().contains("not running on this network"), "{s}");
+    b.close();
+    // kept across a restart, and null stops asking
+    let b = mini(&dir);
+    assert_eq!(b.call("science.status", &json!({}))["user"], "4242");
+    let s = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+    assert!(s.contains("\"sci_user\": 4242"), "{s}");
+    b.call("wallet.unlock", &json!({}));
+    // the person's other wallet may take the account without a cancel; a typo is refused
+    let other = goose_wallet::keys::Keys::from_secret(&[9u8; 32]).address();
+    let mut typo = other.clone();
+    typo.pop();
+    assert_eq!(b.call("science.allow_move", &json!({"to": typo}))["ok"], Value::Bool(false));
+    assert_eq!(b.call("science.allow_move", &json!({"to": other}))["allow_move_to"], other.as_str());
+    let s = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+    let hex = goose_rules::codec::to_hex(&goose_wallet::keys::Keys::from_secret(&[9u8; 32]).addr);
+    assert!(s.contains(&hex) && s.contains("\"fetchers\": []"), "{s}");
+    assert_eq!(b.call("science.allow_move", &json!({"to": null}))["ok"], Value::Bool(true));
+    assert!(!std::fs::read_to_string(dir.join("settings.json")).unwrap().contains(&hex));
+    assert_eq!(b.call("science.link", &json!({"user_id": null}))["link"], "none");
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sign_and_check_a_message_without_a_node() {
+    let dir = std::env::temp_dir().join(format!("goose-app-message-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(b.call("message.sign", &json!({"text": "hi"}))["code"], "no_wallet");
+    let w = b.call("wallet.create", &json!({"password": null, "passphrase": null}));
+    let me = w["address"].as_str().unwrap().to_string();
+    let s = b.call("message.sign", &json!({"text": "GOOSECOIN Discord check 1234"}));
+    assert_eq!(
+        (s["ok"].as_bool(), s["address"].as_str()),
+        (Some(true), Some(me.as_str())),
+        "{s}"
+    );
+    let proof = s["proof"].as_str().unwrap();
+    let v = b.call("message.verify", &json!({ "proof": proof }));
+    assert_eq!(
+        (v["address"].as_str(), v["message"].as_str(), v["mine"].as_bool()),
+        (Some(me.as_str()), Some("GOOSECOIN Discord check 1234"), Some(true)),
+        "{v}"
+    );
+    let bad = b.call("message.verify", &json!({"proof": proof.replace("1234", "1235")}));
+    assert_eq!(bad["ok"], false);
+    assert_eq!(b.call("message.sign", &json!({"text": "two\nlines"}))["ok"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 08 §10.4: keep records go out only for a move of the paying account that this wallet did not ask
+/// for; a move to the wallet the person named in "Allow a move" is theirs.
+#[test]
+fn keep_records_only_for_a_move_nobody_here_asked_for() {
+    use goose_wallet_app::backend::link_view;
+    let mine = "goose1aaaa";
+    // no science entry, or one with no move: nothing to keep
+    assert_eq!(link_view(None, ""), (None, false));
+    let paid = json!({"user_id": "4242", "move_to": null});
+    assert_eq!(link_view(Some(&paid), ""), (Some(4242), false));
+    // a move nobody allowed: keep
+    let moving = json!({"user_id": "4242", "move_to": "goose1bbbb"});
+    assert_eq!(link_view(Some(&moving), ""), (Some(4242), true));
+    // a move to another wallet than the one allowed: keep
+    assert_eq!(link_view(Some(&moving), mine), (Some(4242), true));
+    // the move the person allowed (any letter case on the chain): no keep
+    let allowed = json!({"user_id": "4242", "move_to": "GOOSE1AAAA"});
+    assert_eq!(link_view(Some(&allowed), mine), (Some(4242), false));
+    // a user id that is not a number pays nobody, but a move is still seen
+    let odd: Value = json!({"user_id": "x", "move_to": "goose1bbbb"});
+    assert_eq!(link_view(Some(&odd), ""), (None, true));
+}
+
+#[test]
+fn burn_and_pool_addresses_are_warned_about_not_refused() {
+    use goose_rules::hash::{BURN, POOL, VAULT};
+    let dir = std::env::temp_dir().join(format!("goose-app-reserved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let burn = b.call("wallet.check_address", &json!({"to": goose_wallet::addr::encode(&BURN)}));
+    assert_eq!(burn["ok"], Value::Bool(true), "{burn}");
+    assert_eq!(burn["reserved"], "burn");
+    assert!(burn["reserved_warning"].as_str().unwrap().contains("gone for good"));
+    let pool = b.call("wallet.check_address", &json!({"to": goose_wallet::addr::encode(&POOL)}));
+    assert_eq!(pool["ok"], Value::Bool(true), "{pool}");
+    assert_eq!(pool["reserved"], "pool");
+    assert!(!pool["reserved_warning"].as_str().unwrap().contains("gone for good"));
+    // the vault's own account is one the rules refuse: the wallet says so
+    let vault = b.call("wallet.check_address", &json!({"to": goose_wallet::addr::encode(&VAULT)}));
+    assert_eq!(vault["ok"], Value::Bool(false), "{vault}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn after_close_a_tick_never_reaches_boinc() {
+    let dir = std::env::temp_dir().join(format!("goose-app-closed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    // a stand-in boinccmd where BOINC's would be: it must not be started once the wallet is closed
+    #[cfg(unix)]
+    let (stub, log) = {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = dir.with_extension("boinccmd");
+        let log = dir.with_extension("calls");
+        let _ = std::fs::remove_file(&log);
+        std::fs::write(&stub, format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (stub, log)
+    };
+    #[cfg(unix)]
+    b.set_science_boinccmd(stub.clone());
+    b.close();
+    // drain what close itself may have tried, then a tick must add nothing
+    #[cfg(unix)]
+    let before = std::fs::read_to_string(&log).unwrap_or_default();
+    b.tick();
+    b.science_tick();
+    b.call("science.status", &json!({}));
+    #[cfg(unix)]
+    {
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), before, "a tick after close reached BOINC");
+        let _ = std::fs::remove_file(&stub);
+        let _ = std::fs::remove_file(&log);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stand-in `boinccmd` (Unix) that keeps BOINC's two GPU modes as BOINC does (`MODE::set` and
+/// `MODE::get_current` in its `client/app_control`): a mode set with a number of seconds is temporary and ends by
+/// itself, a mode set with 0 is lasting and ends any temporary one, and `--get_cc_status` prints the one in force
+/// as "current mode" and the lasting one as "perm mode". It logs every call. The wallet runs it instead of the
+/// installed one.
+#[cfg(unix)]
+struct FakeBoinc {
+    exe: std::path::PathBuf,
+    dir: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+fn fake_boinc(tag: &str) -> FakeBoinc {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("goose-settings-boinccmd-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (exe, log) = (dir.join("boinccmd"), dir.join("log"));
+    std::fs::write(dir.join("perm"), "according to prefs").unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+D='{d}'
+echo "$*" >> "$D/log"
+now=$(date +%s)
+perm=$(cat "$D/perm")
+temp=$(cat "$D/temp" 2>/dev/null)
+until=$(cat "$D/until" 2>/dev/null || echo 0)
+cur=$perm; left=0
+if [ -n "$temp" ] && [ "$until" -gt "$now" ]; then cur=$temp; left=$((until-now)); fi
+case "$*" in
+*--get_cc_status*)
+  printf 'CPU status\n    not suspended\n    current mode: according to prefs\n    perm mode: according to prefs\n    perm becomes current in 0 sec\nGPU status\n    not suspended\n    current mode: %s\n    perm mode: %s\n    perm becomes current in %s sec\nNetwork status\n    not suspended\n    current mode: always\n' "$cur" "$perm" "$left" ;;
+*--set_gpu_mode*)
+  set -- $*
+  while [ "$1" != "--set_gpu_mode" ]; do shift; done
+  case "$2" in never) m=never;; always) m=always;; *) m='according to prefs';; esac
+  if [ "$3" = "0" ]; then printf '%s' "$m" > "$D/perm"; rm -f "$D/temp" "$D/until"
+  else printf '%s' "$m" > "$D/temp"; echo $((now+$3)) > "$D/until"; fi ;;
+esac
+"#,
+        d = dir.display()
+    );
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    FakeBoinc { exe, dir, log }
+}
+
+#[cfg(unix)]
+impl FakeBoinc {
+    fn read(&self, f: &str) -> String {
+        std::fs::read_to_string(self.dir.join(f)).unwrap_or_default()
+    }
+    /// every GPU mode the wallet set, in order: "never", "auto" or "always"
+    fn sets(&self) -> Vec<String> {
+        self.calls("--set_gpu_mode ").iter().map(|m| m.split_whitespace().next().unwrap_or("").to_string()).collect()
+    }
+    /// every call that has `what` in it, as what follows it ("--set_gpu_mode " -> "never 90", ...)
+    fn calls(&self, what: &str) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().filter_map(|l| l.split(what).nth(1)).map(String::from).collect()
+    }
+    /// how many times the wallet looked at BOINC
+    fn looks(&self) -> usize {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().filter(|l| l.contains("--get_cc_status")).count()
+    }
+    /// the GPU mode in force now
+    fn mode(&self) -> String {
+        let until: u64 = self.read("until").trim().parse().unwrap_or(0);
+        if until > secs() && !self.read("temp").is_empty() {
+            self.read("temp")
+        } else {
+            self.read("perm")
+        }
+    }
+    /// the lasting GPU mode
+    fn perm(&self) -> String {
+        self.read("perm")
+    }
+    /// when the temporary GPU mode ends (0: there is none)
+    fn until(&self) -> u64 {
+        self.read("until").trim().parse().unwrap_or(0)
+    }
+    /// the person changes BOINC's lasting GPU mode in BOINC Manager
+    fn person_sets(&self, m: &str) {
+        std::fs::write(self.dir.join("perm"), m).unwrap();
+        let _ = std::fs::remove_file(self.dir.join("temp"));
+        let _ = std::fs::remove_file(self.dir.join("until"));
+    }
+    /// the person uses BOINC Manager's "Snooze GPU" (a temporary "never")
+    fn person_snoozes(&self, secs_: u64) {
+        std::fs::write(self.dir.join("temp"), "never").unwrap();
+        std::fs::write(self.dir.join("until"), (secs() + secs_).to_string()).unwrap();
+    }
+    /// the clock moves on: the temporary mode's time is up
+    fn temporary_mode_runs_out(&self) {
+        std::fs::write(self.dir.join("until"), "1").unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[cfg(unix)]
+fn mini_on(dir: &std::path::Path, boinc: &FakeBoinc) -> std::sync::Arc<Backend> {
+    let b = mini(dir);
+    b.set_science_boinccmd(boinc.exe.clone());
+    b
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_in_boinc_manager_is_never_undone_by_the_wallet() {
+    let dir = std::env::temp_dir().join(format!("goose-app-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let boinc = fake_boinc("held");
+    let b = mini_on(&dir, &boinc);
+    // the person turned science on here, then stops the GPU in BOINC Manager; the wallet's own switch still says on
+    assert_eq!(b.call("science.set", &json!({"gpu": "on"}))["gpu"], "on");
+    boinc.person_sets("never");
+    b.call("science.status", &json!({}));
+    b.science_tick();
+    assert!(boinc.sets().iter().all(|c| c != "auto"), "{:?}", boinc.sets());
+    assert_eq!(boinc.mode(), "never");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pause_that_runs_out_and_a_quit_leave_science_stopped_until_the_person_turns_it_on() {
+    let dir = std::env::temp_dir().join(format!("goose-app-pause-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let boinc = fake_boinc("pause");
+    let b = mini_on(&dir, &boinc);
+    assert_eq!(b.call("science.set", &json!({"gpu": "on"}))["gpu"], "on"); // science starts off: the person turns it on
+    let s = b.call("science.set", &json!({"pause_hours": 1}));
+    assert_eq!(s["gpu"], "paused", "{s}");
+    assert_eq!(boinc.mode(), "never");
+    // the hour runs out (the settings file says it ended long ago), and the wallet restarts
+    b.close();
+    let f = dir.join("settings.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    v["paused_until"] = json!(1);
+    std::fs::write(&f, v.to_string()).unwrap();
+    let b = mini_on(&dir, &boinc);
+    b.science_tick();
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(s["gpu"], "off", "{s}");
+    assert!(boinc.sets().iter().all(|c| c != "auto"), "{:?}", boinc.sets());
+    // only the person's own turn-on gives the GPU back
+    let s = b.call("science.set", &json!({"gpu": "on"}));
+    assert_eq!(s["gpu"], "on", "{s}");
+    assert_eq!(boinc.sets().last().map(String::as_str), Some("auto"));
+    assert_eq!(boinc.mode(), "according to prefs");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The science look on its own, against the two-mode stand-in (port 1: nothing real is ever reached).
+#[cfg(unix)]
+fn watch_on(boinc: &FakeBoinc) -> goose_wallet_app::science::Watch {
+    let mut w = goose_wallet_app::science::Watch::default();
+    w.port = Some(1);
+    w.boinccmd = Some(boinc.exe.clone());
+    w
+}
+
+/// One forced look with science on: (on battery, with "pause on battery" on) or plugged in.
+#[cfg(unix)]
+fn look_on(w: &mut goose_wallet_app::science::Watch, held: &mut bool, on: bool, battery: bool) -> goose_wallet_app::science::Want {
+    w.step(held, true, false, on, 0, secs(), true, Some(battery), 80)
+}
+
+/// Audit f3 (2026-12-03): quitting while the wallet's own 90-second battery or heat hold is in force stops
+/// science for good. BOINC shows "never" in force then, but its lasting mode is still "auto": the quit must not
+/// take the hold for a stop, or science comes back 90 seconds after the wallet is gone.
+#[cfg(unix)]
+#[test]
+fn quitting_during_a_battery_or_heat_hold_stops_science_for_good() {
+    use goose_wallet_app::science::Want;
+    let boinc = fake_boinc("f3");
+    let mut w = watch_on(&boinc);
+    let mut held = false;
+    assert_eq!(look_on(&mut w, &mut held, true, true), Want::Battery);
+    assert_eq!(boinc.calls("--set_gpu_mode "), ["never 90"]);
+    assert_eq!((boinc.mode().as_str(), boinc.perm().as_str()), ("never", "according to prefs"), "the hold is in force");
+    // the person quits (Backend::close -> Watch::stop)
+    w.stop(&mut held);
+    assert_eq!(boinc.perm(), "never", "{:?}", boinc.calls("--set_gpu_mode "));
+    assert!(held, "the wallet stopped it");
+    boinc.temporary_mode_runs_out();
+    assert_eq!(boinc.mode(), "never", "science does not come back when the hold's time is up");
+    let _ = std::fs::remove_dir_all(&boinc.dir);
+}
+
+/// Audit f3b: turning science off (or pausing it) during a hold sends the lasting stop at once.
+#[cfg(unix)]
+#[test]
+fn turning_science_off_during_a_hold_stops_it_for_good_at_once() {
+    use goose_wallet_app::science::Want;
+    let boinc = fake_boinc("f3b");
+    let mut w = watch_on(&boinc);
+    let mut held = false;
+    assert_eq!(look_on(&mut w, &mut held, true, true), Want::Battery);
+    assert_eq!(look_on(&mut w, &mut held, false, true), Want::Off);
+    assert!(held);
+    assert_eq!(boinc.perm(), "never");
+    boinc.temporary_mode_runs_out();
+    assert_eq!(boinc.mode(), "never");
+    // a lasting stop already there is not sent again
+    let before = boinc.calls("--set_gpu_mode ").len();
+    assert_eq!(look_on(&mut w, &mut held, false, true), Want::Off);
+    assert_eq!(boinc.calls("--set_gpu_mode ").len(), before);
+    let _ = std::fs::remove_dir_all(&boinc.dir);
+}
+
+/// Audit f7: a battery or heat hold never cuts the person's own "Snooze GPU" short (BOINC keeps one temporary
+/// mode, so a 90-second hold would replace the person's hour). The wallet's own holds are still renewed.
+#[cfg(unix)]
+#[test]
+fn a_battery_or_heat_hold_leaves_the_persons_own_snooze_alone() {
+    use goose_wallet_app::science::Want;
+    let boinc = fake_boinc("f7");
+    boinc.person_snoozes(3600);
+    let snooze_ends = boinc.until();
+    let mut w = watch_on(&boinc);
+    let mut held = false;
+    // unplugged for a moment, then plugged in again
+    assert_eq!(look_on(&mut w, &mut held, true, true), Want::Battery);
+    assert_eq!(look_on(&mut w, &mut held, true, false), Want::Run);
+    assert!(boinc.calls("--set_gpu_mode ").is_empty(), "{:?}", boinc.calls("--set_gpu_mode "));
+    assert_eq!(boinc.until(), snooze_ends, "the person's snooze still ends when they said");
+    // a lasting stop of the person's: no hold over it either
+    boinc.person_sets("never");
+    assert_eq!(look_on(&mut w, &mut held, true, true), Want::Battery);
+    assert!(boinc.calls("--set_gpu_mode ").is_empty());
+    // with nothing of the person's in force, the wallet's own hold is set and renewed at every look
+    boinc.person_sets("according to prefs");
+    assert_eq!(look_on(&mut w, &mut held, true, true), Want::Battery);
+    assert_eq!(look_on(&mut w, &mut held, true, true), Want::Battery);
+    assert_eq!(boinc.calls("--set_gpu_mode "), ["never 90", "never 90"]);
+    assert!(!held, "a hold is not the wallet's lasting stop");
+    let _ = std::fs::remove_dir_all(&boinc.dir);
+}
+
+/// Audit f4: the science look has a thread and timer of its own. A tick held up by a slow link (here a goose
+/// pool that takes its time to answer) does not hold it: BOINC is still looked at, so a battery or heat hold is
+/// renewed before it runs out.
+#[cfg(unix)]
+#[test]
+fn a_slow_tick_does_not_hold_up_the_science_look() {
+    use std::io::Read;
+    let dir = std::env::temp_dir().join(format!("goose-app-slowtick-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // a goose pool that reads each request and then says nothing for a long while
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let pool = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut c = c;
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            });
+        }
+    });
+    let b = quiet(
+        Backend::open(Config {
+            edition: Some(Edition::Mini),
+            data: dir.clone(),
+            net: "goosecoin-3-test".into(),
+            test_params: vec![],
+            genesis_time: None,
+            peers: vec![],
+            pool_url: Some(pool),
+            allow_private_peers: true,
+        })
+        .unwrap(),
+    );
+    let boinc = fake_boinc("slowtick");
+    b.set_science_boinccmd(boinc.exe.clone());
+    b.set_science_every(std::time::Duration::from_millis(500));
+    assert_eq!(b.call("wallet.create", &json!({"password": null, "passphrase": null}))["ok"], Value::Bool(true));
+    assert_eq!(b.call("science.set", &json!({"gpu": "on"}))["gpu"], "on");
+    b.start_science();
+    let t = b.clone();
+    let tick = std::thread::spawn(move || t.tick());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let before = boinc.looks();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let during = boinc.looks() - before;
+    assert!(!tick.is_finished(), "the tick was meant to be waiting on the pool");
+    assert!(during >= 2, "BOINC was looked at {during} times in 4 s while the tick waited");
+    // closing ends the science thread: nothing reaches BOINC after it
+    b.close();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let after = boinc.looks();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert_eq!(boinc.looks(), after, "a look after close");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&boinc.dir);
+}
+
+#[test]
+fn science_starts_off_and_says_which_boinc_it_has_and_the_kessler_account_commands_wait_for_the_bundle() {
+    let dir = std::env::temp_dir().join(format!("goose-app-bundle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(s["gpu"], "off", "a new wallet starts with science off");
+    assert!(matches!(s["client"].as_str(), Some("installed" | "none")), "{s}");
+    assert_eq!(
+        (s["account"].as_str(), s["account_name"].is_null(), s["team_state"].as_str(), s["setup_note"].as_str()),
+        (Some("none"), true, Some("unknown"), Some(""))
+    );
+    for c in ["science.sign_in", "science.sign_in_key", "science.sign_out", "science.join_team"] {
+        let r = b.call(c, &json!({"email": "a@b.c", "password": "x", "key": "00112233445566778899aabbccddeeff"}));
+        assert_eq!(r["ok"], false, "{c}");
+        assert!(!r.to_string().contains("\"x\""), "{r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit G-17: quitting stops science within the few seconds Windows gives a program at log-off and shutdown,
+/// even with a BOINC that hangs and a look at it under way when the wallet quits.
+#[cfg(unix)]
+#[test]
+fn quitting_is_done_in_under_four_seconds_even_with_a_boinc_that_hangs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("goose-app-hang-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("boinccmd-hangs");
+    std::fs::write(&exe, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let b = mini(&dir.join("w"));
+    b.set_science_boinccmd(exe);
+    // a look is under way (it would wait 8 s for BOINC) when the person quits
+    let t = b.clone();
+    let look = std::thread::spawn(move || t.science_tick());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let t0 = std::time::Instant::now();
+    b.close();
+    let took = t0.elapsed();
+    assert!(took < std::time::Duration::from_secs(4), "quitting took {took:?}");
+    let t1 = std::time::Instant::now();
+    look.join().unwrap();
+    assert!(t1.elapsed() < std::time::Duration::from_secs(1), "the look did not give up");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// g's choice (D1, 12-03): quitting always stops BOINC's GPU work, for a person who used science in the wallet
+/// and for one who never touched it. The next start reads "off" and nothing gives the GPU back by itself.
+#[cfg(unix)]
+#[test]
+fn quitting_stops_boincs_gpu_whether_or_not_the_person_used_science() {
+    for used in [false, true] {
+        let dir = std::env::temp_dir().join(format!("goose-app-quit-{used}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let boinc = fake_boinc(&format!("quit-{used}"));
+        let b = mini_on(&dir, &boinc);
+        if used {
+            assert_eq!(b.call("science.set", &json!({"gpu": "on"}))["gpu"], "on");
+        }
+        assert_eq!(boinc.perm(), "according to prefs");
+        b.close();
+        assert_eq!(boinc.perm(), "never", "used science: {used}");
+        // the next start: off, and BOINC's GPU stays stopped
+        let b = mini_on(&dir, &boinc);
+        b.science_tick();
+        assert_eq!(b.call("science.status", &json!({}))["gpu"], "off");
+        assert!(boinc.sets().iter().all(|m| m != "auto"), "{:?}", boinc.sets());
+        assert_eq!(boinc.perm(), "never");
+        b.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&boinc.dir);
+    }
+}
+
+/// g's choice (12-04, "Restart when idle"): after an update is in place the wallet restarts into it, and
+/// science carries on as it was. On before: the new start gives BOINC's GPU back. Off before: it stays off.
+/// A restart note that is not fresh (not this restart) leaves science stopped, as any quit does.
+#[cfg(unix)]
+#[test]
+fn a_restart_into_an_update_carries_science_on_as_it_was_and_never_turns_it_on() {
+    use goose_wallet_app::backend::{restart_ok, RESTART_FILE};
+    for (case, on, stale) in [("on", true, false), ("off", false, false), ("stale", true, true)] {
+        let dir = std::env::temp_dir().join(format!("goose-app-restart-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let boinc = fake_boinc(&format!("restart-{case}"));
+        let b = mini_on(&dir, &boinc);
+        assert!(!b.restart_due(), "no update is in place");
+        if on {
+            assert_eq!(b.call("science.set", &json!({"gpu": "on"}))["gpu"], "on");
+        }
+        b.close_for_restart();
+        // stopped on the way out, as a quit stops it
+        assert_eq!(boinc.perm(), "never", "{case}");
+        let note = dir.join(RESTART_FILE);
+        let v: Value = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+        assert_eq!(v["science"], on, "{case}: {v}");
+        assert_eq!(v["mining"], false, "{case}: {v}");
+        if stale {
+            std::fs::write(&note, json!({"time": 1, "mining": false, "science": true}).to_string()).unwrap();
+        }
+        let before = boinc.sets().len();
+        let b = mini_on(&dir, &boinc);
+        assert!(!note.exists(), "{case}: the note is read once");
+        b.science_tick();
+        let s = b.call("science.status", &json!({}));
+        let after: Vec<String> = boinc.sets()[before..].to_vec();
+        if on && !stale {
+            assert_eq!(s["gpu"], "on", "{case}: {s}");
+            assert_eq!(after.last().map(String::as_str), Some("auto"), "{case}: {after:?}");
+            assert_eq!(boinc.perm(), "according to prefs");
+        } else {
+            assert_eq!(s["gpu"], "off", "{case}: {s}");
+            assert!(after.iter().all(|m| m != "auto"), "{case}: {after:?}");
+            assert_eq!(boinc.perm(), "never");
+        }
+        b.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&boinc.dir);
+    }
+    // the restart waits while a send is on its way or being made, and never locks an open password wallet
+    assert!(restart_ok(true, false, false));
+    assert!(!restart_ok(true, true, false));
+    assert!(!restart_ok(true, false, true));
+    assert!(!restart_ok(false, false, false));
+}
+
+/// Issue 213: a restart into an update gives the GPU back only where the wallet's own quit stopped it. The person
+/// stopped BOINC's GPU in BOINC Manager ("GPU never" or "Snooze GPU") with the wallet's switch still on: the new
+/// start leaves it stopped. With the GPU running, the wallet's own stop is undone. With no restart note (or an old
+/// one), nothing is given back.
+#[cfg(unix)]
+#[test]
+fn a_restart_into_an_update_never_undoes_a_stop_made_in_boinc_manager() {
+    use goose_wallet_app::backend::RESTART_FILE;
+    for case in ["manager-never", "snooze", "running", "no-note", "old-note"] {
+        let dir = std::env::temp_dir().join(format!("goose-app-213-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let boinc = fake_boinc(&format!("213-{case}"));
+        let b = mini_on(&dir, &boinc);
+        assert_eq!(b.call("science.set", &json!({"gpu": "on"}))["gpu"], "on");
+        match case {
+            "manager-never" => boinc.person_sets("never"),
+            "snooze" => boinc.person_snoozes(3600),
+            _ => {}
+        }
+        b.close_for_restart();
+        let note = dir.join(RESTART_FILE);
+        let v: Value = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+        let ours = matches!(case, "running" | "no-note" | "old-note");
+        assert_eq!(v["science"], ours, "{case}: {v}");
+        match case {
+            "no-note" => std::fs::remove_file(&note).unwrap(),
+            "old-note" => std::fs::write(&note, json!({"time": 1, "mining": false, "science": true}).to_string()).unwrap(),
+            _ => {}
+        }
+        let before = boinc.sets().len();
+        let b = mini_on(&dir, &boinc);
+        b.science_tick();
+        b.call("science.status", &json!({}));
+        let after: Vec<String> = boinc.sets()[before..].to_vec();
+        if case == "running" {
+            assert_eq!(after.last().map(String::as_str), Some("auto"), "{case}: {after:?}");
+            assert_eq!(boinc.mode(), "according to prefs", "{case}");
+        } else {
+            assert!(after.iter().all(|m| m != "auto"), "{case}: the GPU was given back: {after:?}");
+            assert_eq!(boinc.mode(), "never", "{case}");
+        }
+        b.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&boinc.dir);
+    }
+}
+
+#[test]
+fn the_gpu_work_dial_is_kept_checked_and_never_turns_science_on() {
+    let dir = std::env::temp_dir().join(format!("goose-app-gpu-pct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(b.call("science.status", &json!({}))["gpu_pct"], 100); // default: all of the time
+    b.call("science.set", &json!({"gpu": "off"}));
+    // a move while science is off leaves it off
+    let s = b.call("science.set", &json!({"gpu_pct": 30}));
+    assert_eq!((s["gpu_pct"].as_u64(), s["gpu"].as_str()), (Some(30), Some("off")));
+    // out of range (or not a number) is refused and changes nothing
+    for bad in [json!(29), json!(101), json!(0), json!(-5), json!("60"), json!(55.5)] {
+        assert_eq!(b.call("science.set", &json!({"gpu_pct": bad}))["ok"], Value::Bool(false), "{bad}");
+    }
+    assert_eq!(b.call("science.status", &json!({}))["gpu_pct"], 30);
+    // a refused dial changes nothing else in the same call
+    assert_eq!(b.call("science.set", &json!({"gpu": "on", "gpu_pct": 999}))["ok"], Value::Bool(false));
+    assert_eq!(b.call("science.status", &json!({}))["gpu"], "off");
+    // a move during a pause leaves the pause in force
+    b.call("science.set", &json!({"gpu": "on", "pause_hours": 2}));
+    let s = b.call("science.set", &json!({"gpu_pct": 60}));
+    assert_eq!((s["gpu_pct"].as_u64(), s["gpu"].as_str()), (Some(60), Some("paused")));
+    assert!(s["paused_until"].as_u64().is_some());
+    // kept across a restart
+    b.call("science.set", &json!({"gpu": "off", "gpu_pct": 45}));
+    b.close();
+    drop(b);
+    let b = mini(&dir);
+    let s = b.call("science.status", &json!({}));
+    assert_eq!((s["gpu_pct"].as_u64(), s["gpu"].as_str()), (Some(45), Some("off")));
+}
+
+#[test]
+fn the_goose_pool_address_is_checked_and_solo_needs_the_own_node() {
+    let dir = std::env::temp_dir().join(format!("goose-app-pool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let r = b.call("settings.set", &json!({"pool_url": ""}));
+    assert!(r["error"].as_str().unwrap().contains("light mode"), "{r}");
+    assert_eq!(b.call("settings.get", &json!({}))["pool_url"], "http://127.0.0.1:9");
+    b.close();
+    drop(b);
+    let full = quiet(Backend::open(Config {
+        edition: Some(Edition::Full),
+        data: dir.clone(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: Some("http://127.0.0.1:9".into()),
+        allow_private_peers: false,
+    })
+    .unwrap());
+    let bad = |u: &str| full.call("settings.set", &json!({"pool_url": u}));
+    assert!(bad("ftp://pool.example.org")["ok"] == Value::Bool(false));
+    assert!(bad("http://pool.example.org")["error"].as_str().unwrap().contains("https://"));
+    assert!(bad("https://pool .example.org")["ok"] == Value::Bool(false));
+    assert_eq!(full.call("settings.get", &json!({}))["pool_url"], "http://127.0.0.1:9");
+    assert_eq!(bad("https://pool.example.org/")["pool_url"], "https://pool.example.org");
+    assert_eq!(bad("")["pool_url"], "");
+    assert_eq!(full.call("mining.status", &json!({}))["mode"], "alone");
+    assert!(bad("https://pool.example.org/path")["ok"] == Value::Bool(false));
+    // solo survives a restart (the wallet is started without --pool)
+    full.close();
+    drop(full);
+    let open = |pool: Option<String>| {
+        quiet(Backend::open(Config {
+            edition: Some(Edition::Full),
+            data: dir.clone(),
+            net: "goosecoin-3-test".into(),
+            test_params: vec![],
+            genesis_time: None,
+            peers: vec![],
+            pool_url: pool,
+            allow_private_peers: false,
+        })
+        .unwrap())
+    };
+    let full = open(None);
+    assert_eq!(full.call("settings.get", &json!({}))["pool_url"], "");
+    assert_eq!(full.call("mining.status", &json!({}))["mode"], "alone");
+    let bad = |u: &str| full.call("settings.set", &json!({"pool_url": u}));
+    assert_eq!(bad("http://localhost:8080")["pool_url"], "http://localhost:8080");
+    assert_eq!(full.call("mining.status", &json!({}))["mode"], "pool");
+    full.close();
+}
+
+/// A stand-in pool desk: answers each POST /pool/report with the next (status, body) and keeps what it was sent.
+type Sent = std::sync::Arc<std::sync::Mutex<Vec<(String, Value, String)>>>;
+
+fn desk(answers: Vec<(u16, &'static str)>) -> (String, Sent) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let g = got.clone();
+    std::thread::spawn(move || {
+        for ((status, body), s) in answers.into_iter().zip(l.incoming().flatten()) {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let (mut len, mut heads) = (0, String::new());
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                if h.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                heads += &h.to_ascii_lowercase();
+            }
+            let mut b = vec![0; len];
+            r.read_exact(&mut b).unwrap();
+            g.lock().unwrap().push((line.trim().to_string(), serde_json::from_slice(&b).unwrap(), heads));
+            let mut s = s;
+            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (url, got)
+}
+
+fn report_wallet(dir: &std::path::Path, pool: &str) -> std::sync::Arc<Backend> {
+    let _ = std::fs::remove_dir_all(dir);
+    quiet(Backend::open(Config {
+        edition: Some(Edition::Mini),
+        data: dir.to_path_buf(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: Some(pool.into()),
+        allow_private_peers: false,
+    })
+    .unwrap())
+}
+
+#[test]
+fn a_bug_report_goes_to_the_pool_with_the_text_the_version_and_the_system_only() {
+    let (url, got) = desk(vec![
+        (200, r#"{"ok":true}"#),
+        (
+            503,
+            r#"{"ok":false,"error":"not_ready","detail":"the report desk is closed"}"#,
+        ),
+        (429, r#"{"ok":false,"error":"too_many","detail":"later"}"#),
+        (404, r#"{"ok":false,"error":"not_found"}"#),
+        (400, r#"{"ok":false,"error":"bad_request","detail":"text"}"#),
+        (400, r#"{"ok":false,"error":"bad_request","detail":"text"}"#),
+        (200, r#"{"ok":true}"#),
+        // a pool from before `more`: the first try is refused over the key, the plain report goes
+        (400, r#"{"ok":false,"error":"bad_request","detail":"keys"}"#),
+        (200, r#"{"ok":true}"#),
+    ]);
+    let dir = std::env::temp_dir().join(format!("goose-app-report-{}", std::process::id()));
+    let b = report_wallet(&dir, &url);
+    // no wallet yet (and none unlocked): a report is still sent
+    let send = |t: &str| b.call("report.send", &json!({ "text": t }));
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "none");
+    // too short, or too long in characters: refused before anything is sent
+    assert_eq!(send(" hi ")["ok"], false);
+    assert_eq!(send(&"x".repeat(1001))["ok"], false);
+    assert_eq!(got.lock().unwrap().len(), 0);
+
+    let r = send("  The send button does nothing  ");
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["id"].as_str().unwrap().len(), 4);
+    let a = b.call("wallet.create", &json!({"password": null, "passphrase": null}));
+    {
+        let g = got.lock().unwrap();
+        assert_eq!(g[0].0, "POST /pool/report HTTP/1.1");
+        assert!(!g[0].2.contains("origin:"), "no Origin header: {}", g[0].2);
+        let o = g[0].1.as_object().unwrap();
+        let mut keys: Vec<_> = o.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["app", "more", "os", "text"]);
+        assert_eq!(o["text"], "The send button does nothing");
+        let more = o["more"].as_object().unwrap();
+        assert!(
+            more.keys().all(
+                |k| ["id", "edition", "tab", "uptime", "mining", "science", "chain", "cpu", "log", "doing", "contact"].contains(&k.as_str())
+            ),
+            "{more:?}"
+        );
+        assert_eq!(more["mining"], "off");
+        assert!(more["uptime"].is_u64());
+        assert_eq!(o["app"], env!("CARGO_PKG_VERSION"));
+        assert!(["Windows", "Linux", "macOS"].contains(&o["os"].as_str().unwrap()));
+        assert!(!g[0].1.to_string().contains(a["address"].as_str().unwrap()));
+    }
+    let err = |t: &str| send(t)["error"].as_str().unwrap().to_string();
+    assert!(err("second report").contains("report desk of your goose pool is closed"));
+    assert_eq!(err("third report"), "The report desk is busy. Try again later.");
+    assert_eq!(err("fourth report"), "This goose pool does not take reports yet.");
+    assert_eq!(err("fifth report"), "The text has characters the desk does not take.");
+    // 1,000 characters of 4 bytes each are fine; a tab and a soft hyphen are made safe before sending
+    assert_eq!(send(&format!("a\tb\u{ad}c {}", "\u{1F986}".repeat(10)))["ok"], true);
+    assert_eq!(
+        got.lock().unwrap()[6].1["text"],
+        format!("a bc {}", "\u{1F986}".repeat(10))
+    );
+    // what the person adds goes in `more`; the address never does, even typed into the log
+    goose_node::net::guard::log::info(&format!("test line for {} at 10.1.2.3", a["address"].as_str().unwrap()));
+    let r = b.call(
+        "report.send",
+        &json!({"text": "it froze", "doing": "pressing Send", "contact": "goose.fan", "tab": "send"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    // the pool was an older one: the plain report went, so there is no number to show
+    assert_eq!(r["id"], Value::Null, "{r}");
+    {
+        let g = got.lock().unwrap();
+        let id = g[7].1["more"]["id"].as_str().unwrap();
+        assert!(id.len() == 4 && id.bytes().all(|c| c.is_ascii_hexdigit()), "{id}");
+        assert!(g[7].1["more"]["chain"].as_str().unwrap().starts_with("goosecoin-3-test"));
+        assert_eq!(g[7].1["more"]["doing"], "pressing Send");
+        assert_eq!(g[7].1["more"]["contact"], "goose.fan");
+        assert_eq!(g[7].1["more"]["tab"], "send");
+        assert!(g[7].1["more"]["log"]
+            .as_str()
+            .unwrap()
+            .contains(" INFO test line for [address] at [ip]"));
+        assert!(!g[7].1["more"]["log"].as_str().unwrap().starts_with("17"), "UNIX times read as a UTC clock");
+        assert!(
+            g[8].1.get("more").is_none(),
+            "the plain report after an old pool's refusal"
+        );
+        assert!(!g[7].1.to_string().contains(a["address"].as_str().unwrap()));
+    }
+    // a bad Discord name or a long "doing" is refused in words before anything is sent; log false sends none
+    let n = got.lock().unwrap().len();
+    assert!(
+        b.call("report.send", &json!({"text": "it froze", "contact": "<@123>"}))["error"]
+            .as_str()
+            .unwrap()
+            .contains("Discord name")
+    );
+    assert!(
+        b.call("report.send", &json!({"text": "it froze", "doing": "x".repeat(501)}))["error"]
+            .as_str()
+            .unwrap()
+            .contains("500")
+    );
+    // the preview sends nothing and shows what would go
+    let p = b.call(
+        "report.send",
+        &json!({"text": "it froze", "doing": "pressing Send", "log": false, "preview": true}),
+    );
+    let p = p["preview"].as_str().unwrap();
+    assert!(
+        p.contains("What went wrong:\nit froze")
+            && p.contains("pressing Send")
+            && p.contains("Mining: off")
+            && !p.contains("Recent log"),
+        "{p}"
+    );
+    assert_eq!(got.lock().unwrap().len(), n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bug_report_says_so_when_the_pool_does_not_answer() {
+    let dir = std::env::temp_dir().join(format!("goose-app-report-down-{}", std::process::id()));
+    let b = report_wallet(&dir, "http://127.0.0.1:9");
+    let r = b.call("report.send", &json!({"text": "nobody home"}));
+    assert_eq!(r["error"], "The goose pool did not answer. Try again in a moment.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bug_report_without_a_goose_pool_says_so() {
+    let dir = std::env::temp_dir().join(format!("goose-app-report-solo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = quiet(Backend::open(Config {
+        edition: Some(Edition::Full),
+        data: dir.clone(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: None,
+        allow_private_peers: false,
+    })
+    .unwrap());
+    assert_eq!(b.call("report.send", &json!({"text": "something broke"}))["error"], "Reports go through your goose pool.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_key_file_copy_is_saved_and_opens_a_wallet_on_another_pc() {
+    let root = std::env::temp_dir().join(format!("goose-app-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (here, there, copies) = (root.join("here"), root.join("there"), root.join("docs"));
+    std::fs::create_dir_all(&copies).unwrap();
+    let err = |r: Value| r["error"].as_str().unwrap_or("").to_string();
+    let a = mini(&here);
+    a.set_copy_dir(copies.clone());
+    assert!(err(a.call("wallet.backup", &json!({}))).contains("no wallet"));
+    // a wallet without a password is never copied
+    let made = a.call("wallet.create", &json!({"password": null}));
+    assert!(err(a.call("wallet.backup", &json!({}))).contains("password first"));
+    a.close();
+    drop(a);
+    let _ = std::fs::remove_dir_all(&here);
+    let a = mini(&here);
+    a.set_copy_dir(copies.clone());
+    let made2 = a.call("wallet.create", &json!({"password": "copy pw"}));
+    assert_ne!(made["address"], made2["address"]);
+    let c1 = a.call("wallet.backup", &json!({}));
+    let c2 = a.call("wallet.backup", &json!({}));
+    let (p1, p2) = (c1["path"].as_str().unwrap().to_string(), c2["path"].as_str().unwrap().to_string());
+    assert!(p1.starts_with(copies.to_str().unwrap()) && p1 != p2, "{c1} {c2}");
+    // the copy is the sealed file as it is: no secret in it, and the same bytes as the wallet's own
+    let copy = std::fs::read_to_string(&p1).unwrap();
+    assert_eq!(copy, std::fs::read_to_string(here.join("wallet.key")).unwrap());
+    assert!(!copy.contains(&made2["words"].as_str().unwrap()[..10]));
+    a.call("wallet.lock", &json!({}));
+    assert!(err(a.call("wallet.backup", &json!({}))).contains("locked"));
+    a.close();
+
+    // on another PC: the copy opens with its password and is for this network
+    let b = mini(&there);
+    assert!(err(b.call("wallet.import", &json!({"text": copy, "password": "wrong"}))).contains("wrong password"));
+    assert!(err(b.call("wallet.import", &json!({"text": copy, "password": null}))).contains("copy's password"));
+    assert!(err(b.call("wallet.import", &json!({"text": "{}", "password": "copy pw"}))).contains("key file"));
+    let rehearsal = goose_wallet::keyfile::seal(&goose_wallet::keys::Keys::from_secret(&[5u8; 32]), "goosecoin-3-rehearsal", Some(b"copy pw")).unwrap();
+    assert!(err(b.call("wallet.import", &json!({"text": rehearsal, "password": "copy pw"}))).contains("this wallet runs"));
+    // a copy without a password is never kept, typed password or not
+    let open_copy = goose_wallet::keyfile::seal(&goose_wallet::keys::Keys::from_secret(&[5u8; 32]), "goosecoin-3-test", None).unwrap();
+    for pw in [json!(null), json!("typed anyway")] {
+        assert!(err(b.call("wallet.import", &json!({"text": open_copy, "password": pw}))).contains("24 words"));
+    }
+    assert!(err(b.call("wallet.import", &json!({"text": " ".repeat(65 * 1024), "password": "copy pw"}))).contains("too big"));
+    assert!(!there.join("wallet.key").exists(), "a refused copy leaves no key file");
+    let r = b.call("wallet.import", &json!({"text": copy, "password": "copy pw"}));
+    assert_eq!(r["address"], made2["address"], "{r}");
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "open");
+    assert_eq!(b.call("wallet.words", &json!({"password": "copy pw"}))["words"], made2["words"]);
+    // the kept file is sealed afresh: the same key, not the copy's bytes
+    let kept = std::fs::read_to_string(there.join("wallet.key")).unwrap();
+    assert_ne!(kept, copy);
+    assert_eq!(goose_wallet::keyfile::read_head(&kept).unwrap().addr, made2["address"].as_str().unwrap());
+    // never over a wallet that is there
+    assert!(err(b.call("wallet.import", &json!({"text": copy, "password": "copy pw"}))).contains("already"));
+    b.close();
+
+    // a wallet with a passphrase: the copy keeps the words' bytes, and the words come back the same
+    let (p3, q3) = (root.join("pp-here"), root.join("pp-there"));
+    let c = mini(&p3);
+    c.set_copy_dir(copies.clone());
+    let made3 = c.call("wallet.create", &json!({"password": "pp pw", "passphrase": "extra words"}));
+    let saved = std::fs::read_to_string(c.call("wallet.backup", &json!({}))["path"].as_str().unwrap()).unwrap();
+    c.close();
+    let d = mini(&q3);
+    let r = d.call("wallet.import", &json!({"text": saved, "password": "pp pw"}));
+    assert_eq!(r["address"], made3["address"], "{r}");
+    let shown = d.call("wallet.words", &json!({"password": "pp pw"}));
+    assert_eq!((shown["passphrase"].as_bool(), &shown["words"]), (Some(true), &made3["words"]));
+    d.close();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_forgotten_password_comes_back_with_the_words_and_a_password_can_change() {
+    let dir = std::env::temp_dir().join(format!("goose-app-rekey-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let err = |r: Value| r["error"].as_str().unwrap_or("").to_string();
+    // nothing to recover before there is a wallet
+    assert!(err(b.call("wallet.recover", &json!({"words": "x", "password": "a"}))).contains("no wallet"));
+    let made = b.call("wallet.create", &json!({"password": "first pw", "passphrase": null}));
+    let (addr, words) = (made["address"].clone(), made["words"].as_str().unwrap().to_string());
+    let file = dir.join("wallet.key");
+    b.call("wallet.lock", &json!({}));
+
+    // words of another wallet change nothing: the file stays as it was, the wallet stays locked
+    let other = goose_wallet::keys::Keys::from_secret(&[9u8; 32]).words();
+    let before = std::fs::read(&file).unwrap();
+    let r = b.call("wallet.recover", &json!({"words": other.as_str(), "password": "new pw"}));
+    assert!(err(r).contains("different wallet"));
+    assert!(err(b.call("wallet.recover", &json!({"words": words, "password": "new pw", "passphrase": "p"})))
+        .contains("no passphrase"));
+    assert!(err(b.call("wallet.recover", &json!({"words": "one two", "password": "new pw"}))).contains("24 words"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "locked");
+
+    // an open wallet changes its password in Settings, not with the words
+    b.call("wallet.unlock", &json!({"password": "first pw"}));
+    assert!(err(b.call("wallet.recover", &json!({"words": words, "password": "x"}))).contains("is open"));
+    b.call("wallet.lock", &json!({}));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // its own words seal the file again with the new password and open the wallet
+    let r = b.call("wallet.recover", &json!({"words": words.to_uppercase(), "password": "new pw"}));
+    assert_eq!((r["ok"].as_bool(), &r["address"]), (Some(true), &addr), "{r}");
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "open");
+    b.call("wallet.lock", &json!({}));
+    assert!(b.call("wallet.unlock", &json!({"password": "first pw"}))["ok"] == Value::Bool(false));
+    assert_eq!(b.call("wallet.unlock", &json!({"password": "new pw"}))["address"], addr);
+
+    // a new password: the current one is needed, and the old one no longer opens the file
+    assert!(err(b.call("wallet.password", &json!({"new_password": "third pw"}))).contains("current password"));
+    assert!(err(b.call("wallet.password", &json!({"password": "nope", "new_password": "third pw"})))
+        .contains("wrong password"));
+    assert!(err(b.call("wallet.password", &json!({"password": "new pw", "new_password": ""}))).contains("empty"));
+    assert!(err(b.call("wallet.password", &json!({"password": "new pw"}))).contains("new password"));
+    let r = b.call("wallet.password", &json!({"password": "new pw", "new_password": "third pw"}));
+    assert_eq!(r["protected"], true, "{r}");
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "open", "a new password keeps the wallet open");
+    b.call("wallet.lock", &json!({}));
+    assert!(b.call("wallet.unlock", &json!({"password": "new pw"}))["ok"] == Value::Bool(false));
+    assert_eq!(b.call("wallet.unlock", &json!({"password": "third pw"}))["address"], addr);
+    assert_eq!(b.call("wallet.words", &json!({"password": "third pw"}))["words"].as_str(), Some(words.as_str()));
+    // two new passwords at once: one at a time, and the file opens with the one that went last
+    let (b1, b2) = (b.clone(), b.clone());
+    let t1 = std::thread::spawn(move || b1.call("wallet.password", &json!({"password": "third pw", "new_password": "p-one"})));
+    let t2 = std::thread::spawn(move || b2.call("wallet.password", &json!({"password": "third pw", "new_password": "p-two"})));
+    let (r1, r2) = (t1.join().unwrap(), t2.join().unwrap());
+    // the second one in finds the file already sealed with the other password and is refused
+    assert!(r1["ok"].as_bool().unwrap() ^ r2["ok"].as_bool().unwrap(), "{r1} {r2}");
+    let won = if r1["ok"] == true { "p-one" } else { "p-two" };
+    assert!(!dir.join("wallet.new").exists());
+    b.call("wallet.lock", &json!({}));
+    assert_eq!(b.call("wallet.unlock", &json!({"password": won}))["address"], addr);
+    b.call("wallet.password", &json!({"password": won, "new_password": "third pw"}));
+    // a locked wallet cannot change its password
+    b.call("wallet.lock", &json!({}));
+    assert!(err(b.call("wallet.password", &json!({"password": "third pw", "new_password": "x"}))).contains("locked"));
+    // no secret ever shows in an error
+    let e = err(b.call("wallet.recover", &json!({"words": other.as_str(), "password": "zz-secret"})));
+    assert!(!e.is_empty() && !e.contains(other.as_str()) && !e.contains("zz-secret"), "{e}");
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // a wallet made without a password gets one, and the words then open it with a password again
+    let dir = std::env::temp_dir().join(format!("goose-app-rekey2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let made = b.call("wallet.create", &json!({"password": null, "passphrase": "extra words"}));
+    let words = made["words"].as_str().unwrap().to_string();
+    assert_eq!(b.call("wallet.password", &json!({"new_password": "now one"}))["protected"], true);
+    b.call("wallet.lock", &json!({}));
+    assert_eq!(b.call("app.info", &json!({}))["protected"], true);
+    assert!(err(b.call("wallet.recover", &json!({"words": words, "password": "pw"}))).contains("has a passphrase"));
+    assert!(err(b.call("wallet.recover", &json!({"words": words, "password": "pw", "passphrase": "wrong"})))
+        .contains("different wallet"));
+    let r = b.call("wallet.recover", &json!({"words": words, "password": "pw", "passphrase": "extra words"}));
+    assert_eq!(r["address"], made["address"], "{r}");
+    let shown = b.call("wallet.words", &json!({"password": "pw"}));
+    assert_eq!((shown["passphrase"].as_bool(), shown["words"].as_str()), (Some(true), Some(words.as_str())));
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fee given as a number is refused in words, not quietly replaced by the smallest fee.
+#[test]
+fn a_fee_that_is_not_text_is_refused() {
+    let dir = std::env::temp_dir().join(format!("goose-app-fee-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(
+        b.call("wallet.create", &json!({"password": null, "passphrase": null}))["ok"],
+        Value::Bool(true)
+    );
+    let to = goose_wallet::addr::encode(&[7u8; 32]);
+    for call in ["wallet.quote", "wallet.send"] {
+        let r = b.call(call, &json!({"to": to, "amount": "0.5", "fee": 0.05}));
+        assert_eq!(r["ok"], Value::Bool(false), "{call}: {r}");
+        assert!(r["error"].as_str().unwrap_or("").contains("fee is text"), "{call}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// settings.set checks every argument before it changes anything.
+#[test]
+fn a_wrong_setting_changes_nothing() {
+    let dir = std::env::temp_dir().join(format!("goose-app-setall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let before = b.call("settings.get", &json!({}));
+    for bad in [
+        json!({"proxy": "socks5://127.0.0.1:9050", "start_mining": true, "threads": 0}),
+        json!({"proxy": "not a proxy", "start_mining": true}),
+        json!({"start_mining": true, "mining_toasts": "yes"}),
+        json!({"start_mining": true, "own_node": 1}),
+        json!({"start_mining": true, "pool_url": "https://pool.example.org"}), // light mode keeps its pool
+    ] {
+        let r = b.call("settings.set", &bad);
+        assert_eq!(r["ok"], Value::Bool(false), "{bad}: {r}");
+        let after = b.call("settings.get", &json!({}));
+        for k in ["proxy", "start_mining", "mining_toasts", "threads", "own_node"] {
+            assert_eq!(after[k], before[k], "{bad}: {k} changed: {after}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--check` (Backend::open_to_look) writes no setting, and a folder that was there keeps its permissions.
+#[cfg(unix)]
+#[test]
+fn a_look_with_check_writes_no_setting() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("goose-app-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    drop(b);
+    let saved = std::fs::read(dir.join("settings.json")).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = |pool: &str| Config {
+        edition: Some(Edition::Mini),
+        data: dir.clone(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: Some(pool.into()),
+        allow_private_peers: false,
+    };
+    let look = Backend::open_to_look(cfg("http://127.0.0.1:8")).unwrap();
+    assert_eq!(look.call("app.info", &json!({}))["ok"], Value::Bool(true));
+    look.stop_engines();
+    assert_eq!(
+        std::fs::read(dir.join("settings.json")).unwrap(),
+        saved,
+        "--check wrote the settings"
+    );
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+    // an ordinary start on a folder that was there does not change its permissions either
+    let b = Backend::open(cfg("http://127.0.0.1:9")).unwrap();
+    b.stop_engines();
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+    // a folder the wallet makes is owner-only
+    let fresh = dir.join("made");
+    let b = Backend::open(Config {
+        data: fresh.clone(),
+        ..cfg("http://127.0.0.1:9")
+    })
+    .unwrap();
+    b.stop_engines();
+    assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn full(dir: &std::path::Path) -> std::sync::Arc<Backend> {
+    quiet(
+        Backend::open(Config {
+            edition: Some(Edition::Full),
+            data: dir.to_path_buf(),
+            net: "goosecoin-3-test".into(),
+            test_params: vec![],
+            genesis_time: None,
+            peers: vec![],
+            pool_url: None, // mining alone: no pool, no network
+            allow_private_peers: false,
+        })
+        .unwrap(),
+    )
+}
+
+/// The idle lock is the person's choice: off by default (nothing locks, however long), and with it on, 15
+/// minutes without use lock the wallet exactly as the Lock button does, and not before. A touch starts the
+/// 15 minutes again, the switch is saved, and a wrong value changes nothing.
+#[test]
+fn the_idle_lock_is_off_by_default_and_locks_after_fifteen_minutes_when_on() {
+    let dir = std::env::temp_dir().join(format!("goose-app-idle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    let s = b.call("settings.get", &json!({}));
+    assert_eq!(
+        (s["idle_lock"].clone(), s["idle_lock_minutes"].clone()),
+        (Value::Bool(false), json!(15)),
+        "{s}"
+    );
+    assert_eq!(
+        b.call("wallet.create", &json!({"password": "hunter22", "passphrase": null}))["ok"],
+        Value::Bool(true)
+    );
+    let state = || b.call("app.info", &json!({}))["wallet"].clone();
+    // off: a day without use locks nothing
+    b.set_idle_for(24 * 3600);
+    b.tick();
+    assert_eq!(state(), "open");
+    // on: the time counts from the switch
+    assert_eq!(
+        b.call("settings.set", &json!({"idle_lock": "yes"}))["ok"],
+        Value::Bool(false)
+    );
+    assert_eq!(b.call("settings.get", &json!({}))["idle_lock"], Value::Bool(false));
+    assert_eq!(
+        b.call("settings.set", &json!({"idle_lock": true}))["idle_lock"],
+        Value::Bool(true)
+    );
+    b.tick();
+    assert_eq!(state(), "open");
+    // not before 15 minutes
+    b.set_idle_for(14 * 60 + 50);
+    b.tick();
+    assert_eq!(state(), "open");
+    // a touch starts the 15 minutes again: without it this tick would lock
+    b.set_idle_for(15 * 60);
+    assert_eq!(b.call("app.touch", &json!({}))["ok"], Value::Bool(true));
+    b.tick();
+    assert_eq!(state(), "open");
+    let _ = b.take_events();
+    b.set_idle_for(15 * 60);
+    b.tick();
+    assert_eq!(state(), "locked");
+    let ev = b.take_events();
+    assert!(ev.iter().any(|(n, v)| n == "locked" && v["why"] == "idle"), "{ev:?}");
+    // the password opens it again, and the 15 minutes start again
+    assert_eq!(
+        b.call("wallet.unlock", &json!({"password": "hunter22"}))["ok"],
+        Value::Bool(true)
+    );
+    b.tick();
+    assert_eq!(state(), "open");
+    // the switch is saved
+    b.close();
+    drop(b);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["idle_lock"], Value::Bool(true), "{saved}");
+    let b = mini(&dir);
+    assert_eq!(b.call("settings.get", &json!({}))["idle_lock"], Value::Bool(true));
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Locking by the idle lock stops mining like the Lock button, and leaves GPU science as the person set it.
+#[test]
+fn the_idle_lock_stops_mining_like_lock_and_leaves_science_alone() {
+    let dir = std::env::temp_dir().join(format!("goose-app-idle-mine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = full(&dir);
+    assert_eq!(
+        b.call("wallet.create", &json!({"password": "hunter22", "passphrase": null}))["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        b.call("settings.set", &json!({"idle_lock": true}))["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        b.call("mining.set", &json!({"on": true, "threads": 1}))["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(b.call("mining.status", &json!({}))["on"], Value::Bool(true));
+    let gpu = b.call("science.status", &json!({}))["gpu"].clone();
+    b.set_idle_for(15 * 60);
+    b.tick();
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "locked");
+    assert_eq!(
+        b.call("science.status", &json!({}))["gpu"],
+        gpu,
+        "the idle lock touched science"
+    );
+    // locked and opened again: mining stays off until the person turns it on (start_mining is off)
+    assert_eq!(
+        b.call("wallet.unlock", &json!({"password": "hunter22"}))["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        b.call("mining.status", &json!({}))["on"],
+        Value::Bool(false),
+        "mining carried on after the lock"
+    );
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wallet with no password has nothing to lock: the idle lock leaves it open and mining carries on.
+#[test]
+fn the_idle_lock_leaves_a_wallet_with_no_password_alone() {
+    let dir = std::env::temp_dir().join(format!("goose-app-idle-nopw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = full(&dir);
+    assert_eq!(
+        b.call("wallet.create", &json!({"password": null, "passphrase": null}))["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        b.call("settings.set", &json!({"idle_lock": true}))["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        b.call("mining.set", &json!({"on": true, "threads": 1}))["ok"],
+        Value::Bool(true)
+    );
+    b.set_idle_for(24 * 3600);
+    b.tick();
+    assert_eq!(b.call("app.info", &json!({}))["wallet"], "open");
+    assert_eq!(b.call("mining.status", &json!({}))["on"], Value::Bool(true));
+    assert_eq!(
+        b.call("settings.set", &json!({"idle_lock": false}))["idle_lock"],
+        Value::Bool(false)
+    );
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Science is off, but the BOINC on this PC runs and will not take the wallet's stop: the screen must not say science
+/// is stopped as if it were. Once BOINC answers, the stop is made and the alarm ends; a BOINC that goes silent after
+/// it took the lasting stop is no alarm.
+#[cfg(unix)]
+#[test]
+fn a_stop_boinc_did_not_take_is_not_shown_as_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("goose-app-deaf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let boinc = fake_boinc("deaf");
+    let deaf = boinc.dir.join("deaf-boinccmd");
+    std::fs::write(&deaf, "#!/bin/sh\necho 'Operation failed: authentication error' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&deaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let b = mini(&dir);
+    b.set_science_boinccmd(deaf.clone());
+    b.set_science_every(std::time::Duration::from_millis(1));
+    b.science_tick();
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(s["gpu"], "off", "{s}");
+    assert_eq!(s["stop_unsure"], true, "{s}");
+    let note = s["note"].as_str().unwrap();
+    assert!(note.contains("could not stop BOINC") && note.contains("BOINC Manager"), "{note}");
+    assert!(!note.contains("GPU science is off"), "{note}");
+    // BOINC answers: the stop is made and the screen no longer doubts it
+    b.set_science_boinccmd(boinc.exe.clone());
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    b.science_tick();
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(s["stop_unsure"], false, "{s}");
+    assert_eq!(boinc.perm(), "never");
+    assert!(boinc.sets().iter().all(|c| c != "auto"), "{:?}", boinc.sets());
+    // BOINC took the lasting stop; going silent afterwards does not undo it, so no alarm
+    b.set_science_boinccmd(deaf);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    b.science_tick();
+    let s = b.call("science.status", &json!({}));
+    assert_ne!(s["boinc"], "connected", "{s}");
+    assert_eq!(s["stop_unsure"], false, "{s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A battery spell during a heat pause does not end it; with no reading after it, the pause goes on, and turning
+/// science off ends it.
+#[cfg(unix)]
+#[test]
+fn a_battery_spell_does_not_end_a_heat_pause() {
+    use goose_wallet_app::science::Want;
+    if goose_wallet_app::science::gpu_temp_c().is_some() {
+        return; // a PC whose GPU temperature can be read: this case needs one that cannot be
+    }
+    let boinc = fake_boinc("hotbat");
+    let mut w = watch_on(&boinc);
+    let mut held = false;
+    w.hot = true; // a heat pause under way
+    assert_eq!(look_on(&mut w, &mut held, true, true), Want::Battery);
+    assert_eq!(look_on(&mut w, &mut held, true, false), Want::Hot);
+    // turning science off ends it; on again, it runs
+    assert_eq!(look_on(&mut w, &mut held, false, false), Want::Off);
+    assert_eq!(look_on(&mut w, &mut held, true, false), Want::Run);
+    let _ = std::fs::remove_dir_all(&boinc.dir);
+}
+
+/// A wallet is paid by one Kessler user at most (08 section 2): asking to link another user while one pays it is refused,
+/// because it could never be confirmed. A settings file that asked before keeps saying "linked", and the tick forgets it.
+#[test]
+fn a_second_kessler_user_is_refused_while_one_pays() {
+    let dir = std::env::temp_dir().join(format!("goose-app-second-user-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(b.call("wallet.create", &json!({"password": null}))["ok"], Value::Bool(true));
+    b.set_science_seen(json!({"user_id": "4242", "move_to": null}));
+    let s = b.call("science.link", &json!({"user_id": 777}));
+    assert_eq!(s["ok"], Value::Bool(false), "{s}");
+    assert!(s["error"].as_str().unwrap_or_default().contains("one Kessler user at most"), "{s}");
+    let s = b.call("science.status", &json!({}));
+    assert_eq!((s["link"].as_str(), s["linked"].as_bool(), s["user"].as_str()), (Some("linked"), Some(true), Some("4242")), "{s}");
+    // the same user, or stop asking, is fine
+    assert_eq!(b.call("science.link", &json!({"user_id": 4242}))["link"], "linked");
+    assert_eq!(b.call("science.link", &json!({"user_id": null}))["link"], "linked");
+    // a settings file from before this asked for user 777 while 4242 pays: still linked, with the reason in the note
+    b.close();
+    let f = dir.join("settings.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    v["sci_user"] = json!(777);
+    std::fs::write(&f, v.to_string()).unwrap();
+    let b = mini(&dir);
+    assert_eq!(b.call("wallet.unlock", &json!({"password": null}))["ok"], Value::Bool(true));
+    b.set_science_seen(json!({"user_id": "4242", "move_to": null}));
+    let s = b.call("science.status", &json!({}));
+    assert_eq!((s["link"].as_str(), s["linked"].as_bool()), (Some("linked"), Some(true)), "{s}");
+    // the tick forgot 777: nothing is sent for it later
+    let v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    assert_eq!(v["sci_user"], 0, "{v}");
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The note for a settings file that asked before: shown until the tick looks.
+#[test]
+fn an_older_ask_keeps_showing_linked_with_the_reason_until_the_tick_looks() {
+    let dir = std::env::temp_dir().join(format!("goose-app-older-ask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(b.call("wallet.create", &json!({"password": null}))["ok"], Value::Bool(true));
+    b.close();
+    let f = dir.join("settings.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    v["sci_user"] = json!(777);
+    std::fs::write(&f, v.to_string()).unwrap();
+    let b = mini(&dir);
+    // locked: the wallet cannot take a look, so the chain's entry is only stored
+    b.set_science_seen(json!({"user_id": "4242", "move_to": null}));
+    let s = b.call("science.status", &json!({}));
+    assert_eq!((s["link"].as_str(), s["linked"].as_bool()), (Some("linked"), Some(true)), "{s}");
+    assert!(s["link_note"].as_str().unwrap().contains("user 777 cannot be linked here"), "{s}");
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While the paying user moves to the person's other wallet, as allowed, another user may be asked for (sent once the
+/// move is done); the moving user itself is never asked for again, and a wanted user that is never sent is forgotten.
+#[test]
+fn another_user_may_be_asked_for_while_the_paying_one_moves_away_as_allowed() {
+    let dir = std::env::temp_dir().join(format!("goose-app-moving-away-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(b.call("wallet.create", &json!({"password": null}))["ok"], Value::Bool(true));
+    let f = dir.join("settings.json");
+    let wanted = || -> Value { serde_json::from_slice::<Value>(&std::fs::read(&f).unwrap()).unwrap()["sci_user"].clone() };
+    let keys = goose_wallet::keys::Keys::from_secret(&[9u8; 32]);
+    let other = keys.address();
+    let hex = goose_rules::codec::to_hex(&keys.addr);
+    // a move nobody allowed: 777 is refused, as while the user stays
+    b.set_science_seen(json!({"user_id": "4242", "move_to": hex}));
+    let s = b.call("science.link", &json!({"user_id": 777}));
+    assert_eq!(s["ok"], Value::Bool(false), "{s}");
+    assert_eq!(b.call("science.allow_move", &json!({"to": other}))["allow_move_to"], other.as_str());
+    // allowed: 777 is accepted, kept by the tick while 4242 is still on its way out, and shown once the move is done
+    let s = b.call("science.link", &json!({"user_id": 777}));
+    assert_eq!(s["link"], "linked", "{s}");
+    b.set_science_seen(json!({"user_id": "4242", "move_to": hex}));
+    assert_eq!(wanted(), 777);
+    b.set_science_seen(Value::Null);
+    assert_eq!(b.call("science.status", &json!({}))["link"], "waiting for the code");
+    assert_eq!(wanted(), 777);
+    // the wanted user is the one moving away as allowed: forgotten
+    assert_eq!(b.call("science.link", &json!({"user_id": 4242}))["link"], "waiting for the code");
+    b.set_science_seen(json!({"user_id": "4242", "move_to": hex}));
+    assert_eq!(wanted(), 0);
+    let s = b.call("science.status", &json!({}));
+    assert_eq!((s["link"].as_str(), s["linked"].as_bool()), (Some("linked"), Some(true)), "{s}");
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Keeping the wallet in the tray when the window closes is on by default, is the person's switch (a wrong value
+/// changes nothing), is saved, and never touches science. The hint that says the wallet is still running comes
+/// once, and not again after a restart (issue #132).
+#[test]
+fn keep_in_the_tray_is_on_by_default_is_saved_and_the_hint_comes_once() {
+    let dir = std::env::temp_dir().join(format!("goose-app-tray-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = mini(&dir);
+    assert_eq!(b.call("settings.get", &json!({}))["keep_in_tray"], Value::Bool(true));
+    assert!(b.keep_in_tray());
+    let gpu = b.call("science.status", &json!({}))["gpu"].clone();
+    assert_eq!(b.call("settings.set", &json!({"keep_in_tray": "yes"}))["ok"], Value::Bool(false));
+    assert_eq!(b.call("settings.get", &json!({}))["keep_in_tray"], Value::Bool(true));
+    assert_eq!(b.call("settings.set", &json!({"keep_in_tray": false}))["keep_in_tray"], Value::Bool(false));
+    assert!(!b.keep_in_tray());
+    assert_eq!(b.call("science.status", &json!({}))["gpu"], gpu, "science is not touched");
+    // the hint: once
+    assert!(b.tray_hint_due());
+    assert!(!b.tray_hint_due());
+    b.close();
+    drop(b);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!((saved["keep_in_tray"].clone(), saved["tray_hint_seen"].clone()), (Value::Bool(false), Value::Bool(true)), "{saved}");
+    let b = mini(&dir);
+    assert_eq!(b.call("settings.get", &json!({}))["keep_in_tray"], Value::Bool(false));
+    assert!(!b.tray_hint_due(), "not again after a restart");
+    b.close();
+    // a settings file from before this existed keeps the new default: on
+    std::fs::write(dir.join("settings.json"), "{\"threads\": 1}\n").unwrap();
+    let b = mini(&dir);
+    assert!(b.keep_in_tray() && b.tray_hint_due());
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,36 @@
+//! The Science and Mine tabs share one layout of three top panels (UI-CONTRACT.md, "Rules for the screens"). These
+//! checks read the page code itself: the big Mine button sends what the bar's switch sends, the GPU effort slider never
+//! turns science on, and the contract says what the screens do.
+
+const APP: &str = include_str!("../ui/app.js");
+const CONTRACT: &str = include_str!("../UI-CONTRACT.md");
+
+#[test]
+fn the_big_mine_button_uses_the_same_action_as_the_bar_switch() {
+    assert!(APP.contains(r#"id="mv-btn" data-act="mine-toggle""#), "Start / Stop mining must use the bar's mine-toggle");
+    assert!(APP.contains(r#"data-act="mine-toggle" disabled><i class="rb-tr">"#), "the bar's switch must still use mine-toggle");
+    assert_eq!(APP.matches("ACT['mine-toggle'] =").count(), 1, "one mining action for both");
+}
+
+#[test]
+fn the_gpu_effort_slider_only_sends_gpu_pct() {
+    let start = APP.find("function setGpu(").expect("setGpu");
+    let body = &APP[start..start + APP[start..].find('\n').unwrap()];
+    assert!(body.contains("sendWork(v)"), "the slider sends gpu_pct through sendWork");
+    assert!(!body.contains("gpu:") && !body.contains("pause_hours"), "the slider never turns science on or ends a pause");
+    assert!(APP.contains("const sendWork = debounce(v => sciSet({ gpu_pct: v }), 350);"));
+}
+
+#[test]
+fn both_tabs_have_the_big_button_in_the_first_cell() {
+    assert!(APP.contains(r#"<button class="btn big" id="sci-btn""#));
+    assert!(APP.contains(r#"<button class="btn big go" id="mv-btn""#));
+    assert!(APP.contains("Resume now"), "a paused science shows Resume now in the big button");
+}
+
+#[test]
+fn the_contract_describes_the_shared_layout() {
+    assert!(CONTRACT.contains("Science and Mine share one layout of three top panels"));
+    assert!(!CONTRACT.contains("It has no mining button (the bar has\n  the switch)"), "the Mine tab now has its button");
+    assert!(CONTRACT.contains("GPU effort slider (`gpu_pct`"));
+}

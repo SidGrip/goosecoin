@@ -1,0 +1,2 @@
+{"blocks":"0","chain":"whole-balance-1","net":"money","note":"sends of the whole balance at height 201, with the miner's coins of the blocks before"}
+{"end":{"height":"200","state_root":"a3c1042fbd416e6aa5b96a26d9e677c6a23e0312c312f1ac6d35db850163cac8","state_sha3":"8f2dc27cdc4be8c836c55a40ff8fc06a21b8d13cd2dd54c5ba4c69ea10df0220","tip":"c24f4b80c84899b40792ca172d56357a3db8cdb28f50c1abde5a219cde2ceb10","work":"0"}}

@@ -1,0 +1,14 @@
+# Fails while a PR has the do-not-merge label. Make "Merge guard" a required check.
+name: Merge guard
+on:
+  pull_request:
+    types: [opened, labeled, unlabeled, synchronize, reopened]
+permissions: {}
+jobs:
+  merge-guard:
+    name: Merge guard
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+        run: echo "Label do-not-merge is set" && exit 1
+      - run: echo ok

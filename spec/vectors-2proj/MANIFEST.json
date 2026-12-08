@@ -1,0 +1,41 @@
+{
+  "format": "1",
+  "seeds": [],
+  "files": {
+    "cases/two-projects.jsonl": {
+      "sha256": "5510bd8528ec546435d601a1a998391ec6db381d0def897f7559439378e1bece",
+      "vectors": "7"
+    },
+    "chains/one-empty.jsonl": {
+      "sha256": "7bbc993c9c112f5dc3398d0587ef638eb0af9cfe72bf5d25bac08868c778405e",
+      "vectors": "1"
+    },
+    "chains/two-main.jsonl": {
+      "sha256": "c584f8d429e891c9fcf3505150f0fdc4a53c46414b0a9c24e44f84bc20bb1ae7",
+      "vectors": "1"
+    },
+    "chains/two-spread.jsonl": {
+      "sha256": "30b4ab3a27d42e5a8cb8df2d0e096ac44e8a38a16e28f1e0708dc054ecda6507",
+      "vectors": "1"
+    },
+    "nets/one-project.json": {
+      "sha256": "14bcd77f7083d6b6bde98d133c326713757bb91dd096169b37e5453eee970397",
+      "vectors": "0"
+    },
+    "nets/two-projects.json": {
+      "sha256": "97d4f2e31d93720897fc0a6ce2c093fdad3ec0a10ae4d8330119b962d12ecdac",
+      "vectors": "0"
+    },
+    "nets/two-spread.json": {
+      "sha256": "8739f3bb802c81d6c0518aab6aa8cf797169797db68595117de35b93324b5257",
+      "vectors": "0"
+    }
+  },
+  "reason_codes": {
+    "E_CANON": "2",
+    "E_SNAP_CONFIRM": "1",
+    "E_SNAP_TIME": "2",
+    "E_SNAP_USER": "1"
+  },
+  "total": "10"
+}

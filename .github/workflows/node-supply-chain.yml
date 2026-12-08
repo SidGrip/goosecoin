@@ -1,0 +1,40 @@
+# Dependency check for the Rust workspace: advisories (RustSec), licences, bans and sources, as set in
+# node/deny.toml. It runs on every pull request and push to main, and once a week, because new advisories
+# appear without any change here.
+name: node supply chain
+
+on:
+  pull_request:
+    paths:
+      - "node/Cargo.lock"
+      - "node/**/Cargo.toml"
+      - "node/deny.toml"
+      - "node/.cargo/**"
+      - ".github/workflows/node-supply-chain.yml"
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-chain-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cargo-deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # actions/checkout v4.2.2, pinned to its commit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      # Built from crates.io at a fixed version, from its own lockfile: no third-party action to trust.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+      - name: cargo deny check
+        run: cargo deny --manifest-path node/Cargo.toml check

@@ -1,0 +1,420 @@
+/* dev/mock.js: a made-up window.goose with answers in the shapes of UI-CONTRACT.md, so the screens open in
+   any browser. Nothing here is real: no keys, no chain, no network. The app never loads ui/dev/.
+   Switches go in the address: ?edition=mini|full &wallet=none|locked|open &protected=0|1 &mode=pool|alone
+   &gpu=on|off|paused &mining=off &battery=0|1 &linked=0|1 &mstate=<a mining state> &fast=1 (a block every 6 s) &slow=1 &bar=0
+   &report=closed|many (report.send: the pool's desk is closed, or busy; with &mode=alone, in Full, it is refused: no goose pool)
+   &pool=old (the Pool tab: an older pool that sends no history, luck or payout numbers; boxes show dashes)
+   &fee=high (every quote comes back with fee_high) &refuse=1 (the chain refuses the next send) &pending=16 (16 sends
+   already on their way, so the next one is refused with words) &tip=<seconds> (age of the tip block at load).
+   From the console: gooseMock.lock() and gooseMock.forget() make the next wallet command answer with the code
+   "locked" or "no_wallet"; gooseMock.refuse() refuses the oldest send on its way; gooseMock.opened lists opened links.
+   Settings has "Run my own node": settings.set {own_node} takes about 2.5 s here, flips app.info's edition, and a node
+   that was just switched on is "catching up" for 9 s. &nodefail=1 makes that switch fail with words.
+   &temp=<degrees>|none (the GPU's temperature; none = unknown) &boinc=down (BOINC is not running, so no task runs) or deaf (the installed BOINC runs but does not take the wallet's stop).
+   The Kessler@Home link: &link=none|waiting|linked|move|switch (switch = user 4242 pays this wallet and user 777 was asked
+   for by an older wallet: the wallet forgets 777 at its first look and nothing is sent for it) &fetchers=0 (no fetchers on this network, so a link waits for ever). science.link {user_id} goes to
+   "waiting for the code"; after 5 s the fetchers answer "code not seen yet" and after 20 s the chain shows the link.
+   gooseMock.linkShows() links at once; gooseMock.move(to) makes someone ask to move the account (to the first address of
+   gooseMock.addresses unless told) and sends the science_move event; gooseMock.moveGone() ends it. The dev bar has
+   buttons for the three. science.allow_move {to} with the address of the move makes the wallet let it be;
+   &allow=1 starts with a move to the second address of gooseMock.addresses allowed (science.status allow_move_to).
+   The BOINC that comes with the wallet: &client=bundled|installed|none (default bundled) and &kessler=none|in|nogroup (the
+   Kessler@Home account at load: none = signed out, in = signed in on team 79, nogroup = signed in but not on the team).
+   science.sign_in {email, password} answers at once with account "working", then ends 2.5 s later: "signed in" and
+   "joined" (the password "wrong" ends as "failed" with words); science.join_team joins the team; science.sign_out signs
+   out. They need &client=bundled. &installed=1: a BOINC on this PC has a Kessler account (science.status installed_account
+   while signed out; science.use_installed_account signs in like science.sign_in, with nothing typed). Nothing leaves the page.
+   The burn and the pool address: gooseMock.burn and gooseMock.pool hold them. A send to either is warned about and
+   goes out only with reserved_ok; the dev bar's two buttons open Send with one typed in.
+   Signed messages: message.sign {text} gives a made-up proof in the real shape (the key and sig are noise, nothing is
+   signed); message.verify {proof} reads the message and the address back out of anything that holds a
+   -----BEGIN GOOSECOIN SIGNED MESSAGE----- line and answers with words otherwise. gooseMock.proof(text, address) makes
+   a proof by someone else (the first address of gooseMock.addresses unless told).
+   Updates: &update= picks where a look at the made-up release log ends:
+     off        a build from source: it never looks, and there is nothing to click
+     uptodate   nothing newer (the default)
+     waiting    version 0.1.1 is out, installs by itself in 21 hours, "Update now" is offered
+     keymove    version 0.1.1 is out but the release key moved: a week's wait and no "Update now" (update_now false)
+     installing version 0.1.1 is being installed (for 20 s, then installed)
+     installed  version 0.1.1 is installed; the wallet restarts into it when no send is on its way
+     offline    the release log could not be reached
+     failed     version 0.1.1 could not be installed
+     refused    a check failed: updates are stopped and there is nothing to click
+     withdrawn  the running version was withdrawn, and 0.1.1 waits with "Update now" (the bar above every tab)
+   &withdrawn=1 marks the running version withdrawn in any of them (uptodate: no newer one is out yet).
+   Like the app, the mock looks by itself a little after it starts (1.5 s here) and sends the update event; update.check
+   starts a look at most once a minute, a look takes 1.2 s, and update.now installs in 4 s.
+   gooseMock.update(name, withdrawn) switches to another of the states above while the page is open.
+   The mock password of a ready-made wallet is "goose". */
+'use strict';
+(() => {
+  const q = new URLSearchParams(location.search), pick = (k, list, d) => list.includes(q.get(k)) ? q.get(k) : d;
+  const O = { edition: pick('edition', ['mini', 'full'], 'full'), wallet: pick('wallet', ['none', 'locked', 'open'], 'open'), protected: q.get('protected') !== '0',
+    mode: pick('mode', ['pool', 'alone'], 'pool'), gpu: pick('gpu', ['on', 'off', 'paused'], 'on'), battery: q.get('battery') === '1', linked: q.get('linked') === '1',
+    mstate: q.get('mstate'), fast: q.get('fast') === '1', slow: q.get('slow') === '1', bar: q.get('bar') !== '0',
+    fee: pick('fee', ['high'], 'normal'), refuse: q.get('refuse') === '1', pending: q.get('pending') === '16', nodefail: q.get('nodefail') === '1', temp: q.get('temp'), boinc: pick('boinc', ['down'], 'ok'), client: pick('client', ['bundled', 'installed', 'none'], 'bundled'), kessler: pick('kessler', ['none', 'in', 'nogroup'], 'none'), installed: q.get('installed') === '1', link: pick('link', ['none', 'waiting', 'linked', 'move', 'switch'], q.get('linked') === '1' ? 'linked' : 'none'), fetchers: q.get('fetchers') !== '0',
+    update: pick('update', ['off', 'uptodate', 'waiting', 'keymove', 'installing', 'installed', 'offline', 'failed', 'refused', 'withdrawn'], 'uptodate'), withdrawn: q.get('withdrawn') === '1', tip: Math.max(0, Math.min(3600, parseInt(q.get('tip'), 10) || 0)) };
+  const fullMode = O.mode, mini = () => O.edition === 'mini'; if (mini()) O.mode = 'pool';   // one app: the edition can flip while it runs
+  const now = () => Math.floor(Date.now() / 1000);
+  const T0 = Date.now() - 47 * 60000;   // the made-up wallet started 47 minutes before the page
+
+  /* ---- addresses: goose1 + bech32m of 32 bytes, 64 characters, with the real typo check ---- */
+  const CS = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l', GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const polymod = v => { let c = 1; for (const x of v) { const b = c >>> 25; c = ((c & 0x1ffffff) << 5) ^ x; for (let i = 0; i < 5; i++) if ((b >> i) & 1) c ^= GEN[i]; } return c >>> 0; };
+  const hrpX = h => [...h].map(c => c.charCodeAt(0) >> 5).concat([0], [...h].map(c => c.charCodeAt(0) & 31));
+  function encode(bytes) { const d = []; let acc = 0, bits = 0; for (const b of bytes) { acc = (acc << 8) | b; bits += 8; while (bits >= 5) { bits -= 5; d.push((acc >> bits) & 31); } } if (bits) d.push((acc << (5 - bits)) & 31);
+    const pm = polymod(hrpX('goose').concat(d, [0, 0, 0, 0, 0, 0])) ^ 0x2bc830a3, chk = [0, 1, 2, 3, 4, 5].map(i => (pm >> (5 * (5 - i))) & 31); return 'goose1' + d.concat(chk).map(x => CS[x]).join(''); }
+  function check(to) { to = String(to || '').trim().toLowerCase();
+    if (/^(0x)?[0-9a-f]{64}$/.test(to)) throw err('That is the hex form of an address. It has no typo check, so the wallet only sends to the goose1 form.');
+    if (!to.startsWith('goose1')) throw err('A goose address starts with goose1.');
+    if (to.length !== 64) throw err(`A goose address has 64 characters. This one has ${to.length}.`);
+    const d = [...to.slice(6)].map(c => CS.indexOf(c)); if (d.includes(-1)) throw err('That address has a character goose addresses never use.');
+    if (polymod(hrpX('goose').concat(d)) !== 0x2bc830a3) throw err('That address has a typo. Check it against the one you were given.');
+    return to; }
+  /* the two addresses the chain itself owns and takes sends to (31 zero bytes, then 0 or 1), with the wallet's words;
+     the other addresses of that shape are refused, as the wallet does */
+  const BURN_A = encode(Array(32).fill(0)), POOL_A = encode(Array(31).fill(0).concat(1));
+  const RES_WORDS = { burn: 'This is the burn address: GOOSE sent there is gone for good.', pool: 'This is the goose pool\'s own account: GOOSE sent there is paid out to the pool\'s members, not to a person you name.' };
+  function checked(to) { const address = check(to), own = address === st.address, reserved = address === BURN_A ? 'burn' : address === POOL_A ? 'pool' : null;
+    if (!reserved && /^q{49}[qpzr]/.test(address.slice(6))) throw err('This is a reserved address that the chain does not take.');
+    return { address, own, reserved, reserved_warning: reserved ? RES_WORDS[reserved] : null }; }
+  const fakeAddr = seed => encode(Array.from({ length: 32 }, (_, i) => (seed * 73 + i * 151 + (seed >> 2) * i) & 255));
+  /* An error carries the contract's code: "locked", "no_wallet" or null. Nothing else. */
+  const err = (m, code = null) => Object.assign(new Error(m), { code: code === 'locked' || code === 'no_wallet' ? code : null });
+
+  /* ---- money: base units as BigInt, GOOSE text out ---- */
+  const U = 100000000n;
+  const toBase = s => { const m = /^(\d+)(?:\.(\d{1,8}))?$/.exec(String(s).trim()); if (!m) throw err('That is not an amount. Type something like 2.5.'); return BigInt(m[1]) * U + BigInt((m[2] || '').padEnd(8, '0')); };
+  const goose = b => { const f = (b % U).toString().padStart(8, '0').replace(/0+$/, ''); return (b / U) + (f ? '.' + f : ''); };
+  const FEE = toBase('0.01');
+
+  /* ---- the made-up world ---- */
+  const others = [fakeAddr(11), fakeAddr(29), fakeAddr(47)];
+  const fresh = O.wallet === 'none';
+  const hexOf = h => (h >>> 0).toString(16).padStart(8, '0').repeat(8);
+  // made-up blocks: a few miners take turns (this wallet among them), and the blocks are not exactly 30 seconds apart
+  const mockBlock = h => ({ id: hexOf(h), height: h, time: st.tip - (st.height - h) * 30 + (h === st.height ? 0 : h * 7 % 13 - 6), miner: h === 0 ? null : h % 4 === 0 && st.address ? st.address : others[h % 3], tx_count: h === 0 ? 0 : h % 3 });
+  const mockTx = (h, i) => ({ id: hexOf(h).slice(0, 62) + '0' + i, kind: 'send', from: (h + i) % 5 === 0 && st.address ? st.address : others[(h + i) % 3], to: others[(h + i + 1) % 3], amount_goose: ((h % 7 + 1) * 1.25 + i).toString(), fee_goose: '0.01', height: h, block: hexOf(h) });
+  const st = {
+    contacts: [{ name: "Mum", address: fakeAddr(11) }, { name: "Dad", address: fakeAddr(12) }],
+    wallet: O.wallet, protected: fresh ? false : O.protected, passphrase: false, password: 'goose', words: null, address: fresh ? null : fakeAddr(3),
+    height: 48212, balance: fresh ? 0n : toBase('2173.2494'), held: fresh ? 0n : toBase('131.82'), drip: fresh ? 0n : toBase('204.37'), nonce: fresh ? 0 : 14,
+    items: fresh ? [] : [
+      { kind: 'pool', amount_goose: '3.184', other: null, id: null, height: 48120, time: now() - 2760, status: 'in block 48120' },
+      { kind: 'vault', amount_goose: '1.8125', other: null, id: null, height: 48120, time: now() - 2760, status: 'in block 48120' },
+      { kind: 'received', amount_goose: '5', other: others[0], id: 'tx-7c1e', height: 47850, time: now() - 10800, status: 'in block 47850' },
+      { kind: 'sent', amount_goose: '2.5', other: others[1], id: 'tx-51aa', height: 45330, time: now() - 86400, status: 'in block 45330' },
+      { kind: 'mined', amount_goose: '0.4306', other: null, id: null, height: 44102, time: now() - 130000, status: 'in block 44102' },
+      { kind: 'sent', amount_goose: '30', other: others[2], id: 'tx-09f3', height: 42990, time: now() - 172800, status: 'in block 42990' },
+    ],
+    mining: { on: !fresh && q.get('mining') !== 'off', threads: 12, max_threads: 23, mode: O.mode, shares: 412, blocks: O.mode === 'alone' ? 3 : 0 },
+    settings: { proxy: '', start_mining: true, mining_toasts: false, idle_lock: false, keep_in_tray: true },
+    sci: { gpu: O.gpu, paused_until: O.gpu === 'paused' ? now() + 3 * 3600 : null, pause_on_battery: true, temp_limit_c: 80, gpu_pct: 100, gpu_pct_live: true, on_battery: O.battery,
+      want: O.link === 'waiting' ? 4242 : O.link === 'switch' ? 777 : 0, seen: ['linked', 'move', 'switch'].includes(O.link) ? 4242 : null, moveTo: O.link === 'move' ? others[0] : null, allow: q.get('allow') === '1' ? others[1] : '', heard: '', timers: [],
+      acct: O.client === 'bundled' && O.kessler !== 'none' ? 'signed in' : 'none', acctName: O.client === 'bundled' && O.kessler !== 'none' ? 'goose-fan' : null, team: O.kessler === 'in' ? 'joined' : 'not joined', setup: '' },
+    nextTx: 1, tip: now() - O.tip, refuseNext: O.refuse, syncUntil: 0,
+  };
+  if (O.pending && !fresh) for (let i = 0; i < 16; i++) st.items.unshift({ kind: 'sent', amount_goose: '0.25', other: others[i % 3], id: 'tx-wait-' + (i + 1), height: null, time: now() - 40 - i, status: 'on its way', _at: Date.now(), _stuck: true });
+  const LINKS = { kessler_team: 'https://kessler.example/team/79', source: 'https://code.example/goosecoin/goosecoin', explorer: 'https://explorer.goosecoin.example/' };
+  const opened = [];
+  const WORDS = 'goose lake river stone paper lantern coal miner honest vault science orbit debris feather winter harbor signal anchor meadow copper violin puzzle garden thunder window bridge marble forest candle pencil island rocket silver danger wisdom yellow'.split(' ');
+  function poolMore() {
+    const h0 = Math.floor(now() / 3600) * 3600, own = st.address, mix = [own, ...others];
+    const hours = Array.from({ length: 24 }, (_, i) => { const t = h0 - (23 - i) * 3600, cur = i === 23, seconds = cur ? Math.max(60, now() - t) : 3600, rate = 300000 + 90000 * Math.sin(i / 3.2) + 12000 * i;
+      return { t, seconds, work: Math.round(rate * seconds), blocks: i % 6 === 2 ? 1 : 0, expected: Math.round(seconds / 3600 * 24) / 24 * 0.9 }; });
+    const blocks = Array.from({ length: 8 }, (_, i) => ({ height: st.height - i * 9, time: now() - 600 - i * 3100, address: mix[i === 2 ? 0 : (i % mix.length)], you: i === 2, effort: [0.62, 1.4, 0.8, 2.35, 1.0, 0.31, 1.15, 0.9][i], reward: 220000000 }));
+    return { reward: 220000000, miners_part: 43560000, hours, luck_24h: { blocks: 4, expected: 3.6 }, recent_blocks: blocks, paid_today: { blocks: 2, miners: 87120000 }, vault: { height: st.height - 9, time: now() - 4100, set_aside: 53400000 } };
+  }
+  const POOL = 'the RandomX pool', POOL_URL = 'https://pool.goosecoin.test'; st.settings.pool_url = O.mode === 'alone' ? '' : POOL_URL;
+
+  const subs = {};
+  const emit = (ev, data) => (subs[ev] || []).forEach(fn => { try { fn(JSON.parse(JSON.stringify(data))); } catch (e) { console.error(e); } });
+  if (q.get('tray') === '1') setTimeout(() => emit('tray', { first: true }), 1500);   // ?tray=1: the first close to the tray, as the toast shows it
+  const info = () => ({ edition: O.edition, version: RUNNING, net: 'goosecoin-3-test', wallet: st.wallet, protected: st.protected, passphrase: st.passphrase, address: st.address, links: Object.assign({}, LINKS) });
+  const balance = () => ({ balance_base: st.balance.toString(), balance_goose: goose(st.balance), held_goose: goose(st.held), dripping_goose: goose(st.drip), nonce: st.nonce, height: st.height, source: mini() ? 'reported by the pool' : 'your node' });
+  const syncing = () => !mini() && Date.now() < st.syncUntil;
+  const mstate = () => !st.mining.on ? 'stopped' : O.mstate || (syncing() ? 'waiting for the chain' : 'mining');
+  const mining = () => { const m = st.mining, live = m.on && mstate() === 'mining'; return { on: m.on, threads: m.threads, max_threads: m.max_threads, hashrate: live ? Math.round(m.threads * 820 * (.97 + Math.random() * .06)) : 0, mode: m.mode, pool: m.mode === 'pool' ? POOL : null, shares: m.shares, blocks: m.blocks, state: mstate() }; };
+  const settings = () => ({ threads: st.mining.threads, max_threads: st.mining.max_threads, proxy: st.settings.proxy, pool_url: mini() ? POOL_URL : st.settings.pool_url, start_mining: st.settings.start_mining, mining_toasts: !!st.settings.mining_toasts, idle_lock: !!st.settings.idle_lock, idle_lock_minutes: 15, keep_in_tray: st.settings.keep_in_tray !== false, own_node: !mini() });
+  function science() {
+    const s = st.sci; if (s.gpu === 'paused' && s.paused_until && s.paused_until <= now()) { s.gpu = 'off'; s.paused_until = null; }   // a pause that runs out reads "off" (UI-CONTRACT.md): science never starts again by itself
+    // ?boinc=deaf: the installed BOINC runs but does not answer the wallet, so a stop cannot be made
+    const deaf = O.client === 'installed' && O.boinc === 'deaf';
+    const down = O.client === 'none' || O.boinc === 'down' || deaf, boinc = O.client === 'none' ? 'BOINC was not found on this PC' : deaf ? 'BOINC would not let this account control it' : down ? 'BOINC is not running' : 'connected';
+    const stop_unsure = deaf && s.gpu !== 'on';
+    const battery = s.gpu === 'on' && s.pause_on_battery && s.on_battery, resting = down || s.gpu !== 'on' || battery;
+    const temp_c = O.temp === 'none' ? null : /^[0-9]+$/.test(O.temp || '') ? +O.temp : resting ? 41 : 66 + Math.floor(Date.now() / 5000) % 5;
+    const hot = s.gpu === 'on' && temp_c != null && temp_c > s.temp_limit_c, running = !resting && !hot;
+    const why = stop_unsure ? `The wallet could not stop BOINC's GPU work: ${boinc}. BOINC may still be using the GPU: stop it in BOINC Manager.`
+      : s.gpu === 'off' ? 'You switched it off.' : s.gpu === 'paused' ? 'You paused it.' : deaf ? `GPU science runs through BOINC, and the wallet cannot reach it: ${boinc}.` : down ? 'BOINC is not running, so no science task can start. Open BOINC and it picks up again.' : battery ? 'The laptop is on battery, so the lab is resting.' : hot ? `The GPU is at ${temp_c} degrees, over your limit of ${s.temp_limit_c}. Science waits until it cools.` : '';
+    const [link, user, code, link_note] = linkWords();
+    return { gpu: s.gpu, paused_until: s.paused_until, pause_on_battery: s.pause_on_battery, temp_limit_c: s.temp_limit_c, gpu_pct: s.gpu_pct, gpu_pct_live: true, on_battery: s.on_battery, tasks_hour: 2, tasks_day: 31, temp_c, boinc, stop_unsure, running, progress: running ? Math.round(((Date.now() / 60000) % 1) * 1000) / 1000 : null, linked: link === 'linked' || link === 'move waiting', user, link, code, link_note, allow_move_to: s.allow || null, team: 79, note: why || link_note,
+      client: O.client, installed_account: O.client === 'bundled' && O.installed && s.acct === 'none', account: O.client === 'bundled' ? s.acct : 'none', account_name: O.client === 'bundled' ? s.acctName : null, team_state: O.client === 'bundled' && s.acct === 'signed in' ? s.team : 'unknown', setup_note: s.setup };
+  }
+  /* The link, in the wallet's own words (the same sentences as the backend's link_words). */
+  const CODE = '[goose:tqcqociekjbhlbvd]';
+  function linkWords() {
+    const s = st.sci, code = st.wallet === 'open' ? CODE : null;
+    // the tick forgets a wanted user that is never to be sent: another user pays this wallet and stays, or the wanted user is the one moving away as allowed
+    if (s.want && s.seen != null && ((s.seen !== s.want) !== !!(s.moveTo && s.moveTo === s.allow))) { s.want = 0; s.timers.forEach(clearTimeout); s.timers = []; s.heard = ''; }
+    if (s.seen != null) {
+      if (s.moveTo && s.moveTo === s.allow) return ['linked', String(s.seen), code, `Kessler@Home user ${s.seen} is moving to your other wallet, as you allowed. This wallet does not cancel it.`];
+      if (s.moveTo) return ['move waiting', String(s.seen), code, 'Someone who knows your Kessler@Home password asked to move your science pay to another wallet. This wallet cancels it. Change your Kessler password.'];
+      return ['linked', String(s.seen), code, `Kessler@Home user ${s.seen} pays this wallet. You can take the code out of your Kessler name now.`];
+    }
+    if (!s.want) return ['none', null, code, `Link your Kessler@Home account: ${code ? `put ${code} anywhere in your Kessler user name, then enter your Kessler user ID here` : 'open your wallet to see the code for your Kessler user name'}.`];
+    let n = `Put ${code || 'the code'} anywhere in your Kessler@Home user name. The link can take up to about four and a half hours to show, and a new Kessler account has to finish its first task first.`;
+    n += " If this Kessler account pays another wallet now and that wallet is still running, it cancels this move unless you first give it this wallet's address (Science, Allow a move), and after a cancel the next try waits 7 days.";
+    if (!O.fetchers) n += ' The fetchers that confirm links are not running on this network yet, so the link waits.'; else if (s.heard) n += ` Last answer: ${s.heard}.`;
+    return ['waiting for the code', String(s.want), code, n];
+  }
+  const linkShows = () => { const s = st.sci; s.timers.forEach(clearTimeout); s.timers = []; s.seen = s.seen != null && !(s.moveTo && s.moveTo === s.allow) ? s.seen : s.want || 4242; s.moveTo = null; s.heard = ''; };
+  function linkMove(to) { const s = st.sci; if (s.seen == null || (s.want && s.want !== s.seen)) linkShows(); s.moveTo = to || others[0]; if (s.moveTo !== s.allow) emit('science_move', { user: String(s.seen) }); }
+  /* ---- updates: a made-up release log, in the wallet's own words (the same sentences as the backend's update.rs) ---- */
+  const RUNNING = '0.1.0', NEWER = '0.1.1', LOOK_GAP = 60000;
+  const OFF_NOTE = "This build does not update itself: a new version is a download from the project's release page.";
+  const upd = { state: 'not checked yet', latest: null, ready_at: null, note: '', checked_at: null, withdrawn: false, hand_ok: false, busy: false, last: 0, done: false, seen: now() - 3 * 3600, timer: 0 };
+  const upOff = () => Object.assign(upd, { state: 'off', latest: null, ready_at: null, note: OFF_NOTE, checked_at: null, withdrawn: false, hand_ok: false });
+  const upStatus = () => ({ version: RUNNING, state: upd.state, latest: upd.latest, ready_at: upd.ready_at, note: upd.note, checked_at: upd.checked_at, withdrawn: upd.withdrawn, update_now: upd.state === 'waiting' && upd.hand_ok });
+  const upSet = o => { Object.assign(upd, o); emit('update', upStatus()); };
+  const INSTALLED = { state: 'installed', latest: NEWER, ready_at: null, note: `Version ${NEWER} is installed and checked. The wallet restarts into it when no send is on its way (mining and science carry on as they were).` };
+  // where one look at the log ends
+  function upLand() {
+    const wd = O.withdrawn || O.update === 'withdrawn', none = { latest: null, ready_at: null, hand_ok: false, withdrawn: wd };
+    const waits = { state: 'waiting', latest: NEWER, ready_at: upd.seen + 1200, hand_ok: true, withdrawn: wd, note: `Version ${NEWER} is in the public release log. It installs by itself 20 minutes after this wallet first saw it, or now if you click Update now.` };
+    if (upd.done) return Object.assign({ withdrawn: wd }, INSTALLED);
+    return ({
+      uptodate: Object.assign({}, none, { state: 'up to date', note: wd ? 'This version was withdrawn in the release log; no newer one is out yet.' : '' }),
+      waiting: waits, withdrawn: waits,
+      keymove: Object.assign({}, waits, { ready_at: upd.seen + 7 * 86400, hand_ok: false, note: `Version ${NEWER} is signed by a new release key. After a key move every wallet waits a week before installing, so people have time to check the move was real.` }),
+      installing: Object.assign({}, waits, { state: 'installing' }),
+      installed: Object.assign({ hand_ok: false, withdrawn: wd }, INSTALLED),
+      offline: Object.assign({}, none, { state: 'offline', note: 'Could not reach the release log: the server did not answer in 20 seconds' }),
+      failed: Object.assign({}, waits, { state: 'failed', hand_ok: false, note: `Version ${NEWER} was not installed: the wallet may not write to its program folder. Download it from the release page instead.` }),
+      refused: Object.assign({}, none, { state: 'refused', note: 'Updates are stopped: the release log no longer holds version 0.0.9, which this wallet saw in it before.' }),
+    })[O.update];
+  }
+  const upInstalled = () => { upd.done = true; upd.busy = false; upSet(Object.assign({ checked_at: now() }, INSTALLED)); };
+  function upLook() {
+    if (upd.busy || O.update === 'off') return; upd.busy = true; upd.last = Date.now(); upSet({ state: 'checking' });
+    upd.timer = setTimeout(() => { upd.busy = false; upSet(Object.assign({ checked_at: now() }, upLand()));
+      if (upd.state === 'installing') { upd.busy = true; upd.timer = setTimeout(upInstalled, 20000); } }, 1200);
+  }
+  if (O.update === 'off') upOff(); else setTimeout(() => { if (!upd.last) upLook(); }, 1500);   // the first look, a little after start
+  function upSwitch(name, withdrawn) { clearTimeout(upd.timer); O.update = name; O.withdrawn = !!withdrawn; Object.assign(upd, { busy: false, done: false, last: 0 }); if (name === 'off') { upOff(); emit('update', upStatus()); } else upLook(); }
+  const quote = (to, amount, fee) => { const a = toBase(amount), f = fee == null ? (O.fee === 'high' ? FEE * 150n : FEE) : toBase(fee); if (a <= 0n) throw err('Send more than zero.'); const c = checked(to);
+    const enough = a + f <= st.balance; return { reserved: c.reserved, reserved_warning: c.reserved_warning, amount_goose: goose(a), fee_goose: goose(f), total_goose: goose(a + f), enough, why: enough ? null : `You can spend ${goose(st.balance)} GOOSE. This needs ${goose(a + f)} with the fee.`, fee_high: f > FEE * 100n }; };
+  const need = w => { if (st.wallet === w) return;
+    if (w !== 'none' && st.wallet === 'none') throw err('There is no wallet on this PC yet. Make one or bring one back first.', 'no_wallet');
+    if (w === 'open') throw err('The wallet is locked. Unlock it first.', 'locked');
+    throw err(w === 'none' ? 'This PC already has a wallet.' : 'The wallet is not locked.'); };
+  const waiting = () => st.items.filter(x => x.kind === 'sent' && x.status === 'on its way');
+  function refuse(it, code) { if (!it || it.status !== 'on its way') return false; it.status = `refused (${code})`; it.height = null;
+    st.balance += it._total || 0n; if (it._total) st.nonce--; emit('refused', { id: it.id, code }); if (st.wallet === 'open') emit('balance', balance()); return true; }
+  const secret = (v, what) => { if (v === '') throw err(`An empty ${what} is not a ${what}. Leave it out instead.`); return v == null ? null : String(v); };
+  function born(password, passphrase) { st.wallet = 'open'; st.protected = password != null; st.password = password; st.passphrase = passphrase != null;
+    const w = []; if (!st.protected) w.push('No password: anyone who can read this file can spend from it.'); if (st.passphrase) w.push('You set a passphrase. The 24 words alone will not open this wallet. If you forget the passphrase, nobody can get the wallet back.'); return w; }
+
+  /* ---- signed messages: the shape of node/docs/SIGNED-MESSAGES.md, with noise where the key and the signature go ---- */
+  const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const noise = (bytes, seed) => { let x = (seed * 2654435761 + 12345) >>> 0, out = ''; const n = Math.ceil(bytes / 3) * 4, pad = (3 - bytes % 3) % 3;
+    for (let i = 0; i < n - pad; i++) { x = (x * 1664525 + 1013904223) >>> 0; out += B64[x >>> 26]; } return out + '='.repeat(pad); };
+  const HIDDEN = [[0, 31], [127, 159], [0x61c, 0x61c], [0x200e, 0x200f], [0x2028, 0x202e], [0x2066, 0x2069], [0xfeff, 0xfeff]];   // control characters, line separators, direction marks
+  const msgText = t => { if (typeof t !== 'string') throw err('text is missing'); const n = new TextEncoder().encode(t).length;
+    if (!n) throw err('the message is empty'); if (n > 1024) throw err('the message is longer than 1024 bytes');
+    if (t.trim() !== t) throw err('the message starts or ends with a blank'); if (t.startsWith('-----')) throw err('the message starts with -----');
+    if ([...t].some(c => HIDDEN.some(([a, b]) => c.codePointAt(0) >= a && c.codePointAt(0) <= b))) throw err('the message is one line of plain text: no line breaks, tabs or hidden direction marks');
+    return t; };
+  const armor = (text, address) => { const seed = [...text + address].reduce((a, c) => (a * 31 + c.codePointAt(0)) >>> 0, 7);
+    return `-----BEGIN GOOSECOIN SIGNED MESSAGE-----\n${text}\n-----BEGIN SIGNATURE-----\naddress: ${address}\nkey: ${noise(1312, seed)}\nsig: ${noise(2420, seed + 1)}\n-----END GOOSECOIN SIGNED MESSAGE-----\n`; };
+  function unarmor(proof) { if (typeof proof !== 'string') throw err('proof is missing'); if (proof.length > 64 * 1024) throw err('this is too long to be a signed message');
+    const L = proof.split('\n').map(x => x.trim()), at = L.indexOf('-----BEGIN GOOSECOIN SIGNED MESSAGE-----'); if (at < 0) throw err('no -----BEGIN GOOSECOIN SIGNED MESSAGE----- line');
+    if (L[at + 1] == null) throw err('the message line is missing'); if (L[at + 2] !== '-----BEGIN SIGNATURE-----') throw err('the message is one line, followed by -----BEGIN SIGNATURE-----');
+    const end = L.indexOf('-----END GOOSECOIN SIGNED MESSAGE-----', at); if (end < 0) throw err('no -----END GOOSECOIN SIGNED MESSAGE----- line');
+    const a = L.slice(at + 3, end).find(x => x.startsWith('address: ')); if (!a) throw err('the address is missing');
+    let address; try { address = check(a.slice(9)); } catch (e) { throw err('the address has a typo'); }
+    return { address, message: msgText(L[at + 1]), mine: st.wallet === 'open' && address === st.address }; }
+
+  const API = {
+    'app.info': () => info(),
+    'app.open_link': a => { if (typeof a.url !== 'string' || !Object.values(LINKS).includes(a.url)) throw err('The wallet only opens the links it lists itself.'); opened.push(a.url); return {}; },
+    'app.quit': () => { st.mining.on = false; st.sci.gpu = 'off'; setTimeout(() => { document.body.innerHTML = '<p style="font:600 18px system-ui;padding:40px">The mock wallet has quit: mining, science and the node are stopped, and the window would close now. Reload to start again.</p>'; }, 500); return {}; },
+    'wallet.create': a => { need('none'); const pw = secret(a.password, 'password'), pp = secret(a.passphrase, 'passphrase');
+      st.words = Array.from({ length: 24 }, () => WORDS[Math.floor(Math.random() * WORDS.length)]); st.address = fakeAddr(Math.floor(Math.random() * 9000) + 100);
+      return { address: st.address, words: st.words.join(' '), warnings: ['Write the 24 words on paper. They are the only way back into this wallet.'].concat(born(pw, pp)) }; },
+    'wallet.restore': a => { need('none'); if (typeof a.words !== 'string') throw err('The words come as one line of text, one after another.'); const w = a.words.trim().split(/\s+/);
+      if (w.length !== 24) throw err(`These are ${w.length} words. A wallet has 24.`); const bad = w.find(x => !/^[a-z]+$/.test(x)); if (bad) throw err(`"${bad}" is not one of the words a wallet uses.`);
+      const pw = secret(a.password, 'password'), pp = secret(a.passphrase, 'passphrase'); st.words = w; st.address = fakeAddr(w.join('').length * 7 + w[0].charCodeAt(0));
+      st.balance = toBase('12.5'); return { address: st.address, warnings: born(pw, pp) }; },
+    'wallet.unlock': a => { need('locked'); if (st.protected && a.password !== st.password) throw err('That is not the password. Try again.'); st.wallet = 'open'; return { address: st.address }; },
+    'wallet.lock': () => { need('open'); st.wallet = 'locked'; return {}; },
+    'app.touch': () => ({}),   // the real wallet counts the idle lock from here; the mock never locks by itself
+    'wallet.words': a => { need('open'); if (st.protected && a.password !== st.password) throw err('That is not the password. The words stay hidden.');
+      return { words: (st.words || WORDS.slice(0, 24)).join(' '), passphrase: st.passphrase, warnings: ['Anyone who sees these words can spend your GOOSE.'] }; },
+    'wallet.backup': () => { need('open'); if (!st.protected) throw err('add a password first: a copy without one would hold your key in plain sight'); return { path: 'C:/Users/you/Documents/goose3-key-copy-mdeq7k2a.key' }; },
+    'wallet.import': a => { need('none'); if (typeof a.text !== 'string' || !a.text.includes('goosecoin-3 key')) throw err('this is not a key file');
+      if (a.password == null) throw err("type the copy's password"); if (a.password !== 'goose') throw err('wrong password, or the key file was changed'); st.address = fakeAddr(4242); return { address: st.address, warnings: born('goose', null) }; },
+    'wallet.recover': a => { need('locked'); const w = String(a.words || '').trim().toLowerCase().split(/\s+/);
+      if (w.length !== 24) throw err(`24 words are needed, not ${w.length}`); if (st.words && w.join(' ') !== st.words.join(' ')) throw err('these words open a different wallet, not the one on this PC: nothing changed');
+      if (st.passphrase && !a.passphrase) throw err('this wallet has a passphrase: type it with the words');
+      if (!st.passphrase && a.passphrase) throw err('this wallet has no passphrase: leave it empty');
+      const pw = secret(a.password, 'password'); st.wallet = 'open'; st.protected = pw != null; st.password = pw; return { address: st.address, warnings: [] }; },
+    'wallet.password': a => { need('open'); if (st.protected && a.password !== st.password) throw err('wrong password, or the key file was changed');
+      const n = secret(a.new_password, 'new password'); if (n == null) throw err('choose a new password'); st.protected = true; st.password = n; return { protected: true }; },
+    'wallet.balance': () => { need('open'); return balance(); },
+    'wallet.check_address': a => checked(a.to),
+    // the address book (contacts.json in the real wallet): the same checks, kept in the page while it is open
+    'contacts.list': () => ({ contacts: st.contacts }),
+    'contacts.save': a => { const name = String(a.name || '').split(/\s+/).filter(Boolean).join(' '); if (!name) throw err('Give this address a name.'); if (name.length > 40) throw err('A name is at most 40 characters.');
+      const address = checked(a.address).address, at = a.was ? st.contacts.findIndex(c => c.address === a.was) : -1; if (a.was && at < 0) throw err('That entry is no longer in the address book.');
+      const dup = st.contacts.find((c, i) => c.address === address && i !== at); if (dup) throw err(`That address is already saved as ${dup.name}.`);
+      if (at >= 0) st.contacts[at] = { name, address }; else st.contacts.push({ name, address }); return { contacts: st.contacts }; },
+    'contacts.delete': a => { const n = st.contacts.length; st.contacts = st.contacts.filter(c => c.address !== a.address); if (st.contacts.length === n) throw err('That entry is no longer in the address book.'); return { contacts: st.contacts }; },
+    'wallet.quote': a => { need('open'); return quote(a.to, a.amount, a.fee); },
+    'wallet.send': a => { need('open'); const qv = quote(a.to, a.amount, a.fee); if (!qv.enough) throw err(qv.why);
+      if (qv.fee_high && a.fee_high_ok !== true) throw err(`A fee of ${qv.fee_goose} GOOSE is over 100 times the smallest fee. Confirm it to send.`);
+      if (qv.reserved && a.reserved_ok !== true) throw err(RES_WORDS[qv.reserved] + ' Confirm it to send.');
+      if (waiting().length >= 16) throw err('16 of your sends are still on their way. Wait for one to land in a block, then send again.');
+      const id = 'tx-mock-' + (st.nextTx++), total = toBase(qv.total_goose); st.balance -= total; st.nonce++;
+      st.items.unshift({ kind: 'sent', amount_goose: qv.amount_goose, other: check(a.to), id, height: null, time: now(), status: 'on its way', _at: Date.now(), _total: total, _refuse: st.refuseNext });
+      st.refuseNext = false;
+      emit('balance', balance()); return Object.assign({ id, status: 'on its way', warnings: [] }, qv); },
+    'wallet.activity': () => { need('open'); return { items: st.items.map(({ _at, _total, _refuse, _stuck, ...x }) => x) }; },
+    'message.sign': a => { need('open'); const text = msgText(a.text); return { address: st.address, message: text, proof: armor(text, st.address) }; },
+    'report.send': a => { const tidy = v => String(v || '').replace(/\t/g, ' ').replace(/\u00ad/g, '').trim(), t = tidy(a.text), n = [...t].length; if (n < 5 || n > 1000) throw err('Write between 5 and 1,000 characters.');
+      const doing = tidy(a.doing), contact = tidy(a.contact); if ([...doing].length > 500) throw err('Say what you were doing in 500 characters or fewer.');
+      if (!/^[A-Za-z0-9 ._+-]{0,40}$/.test(contact)) throw err('A Discord name is up to 40 letters, digits, dots, dashes and underscores.');
+      if (a.preview) { const m = mining(), up = Math.floor((Date.now() - T0) / 1000), clk = t => new Date(t * 1000).toISOString().slice(11, 19), log = a.log === false ? '' : `${clk(now() - 60)} INFO tip ${st.height - 1} from [ip]\n${clk(now() - 30)} INFO pool session open for [address]\n${clk(now())} INFO tip ${st.height}`;
+        return { preview: `Bug report · app 1.6.1 · Linux\n\nWhat went wrong:\n${t}\n${doing ? `\nWhat you were doing:\n${doing}\n` : ''}\n${contact ? `Discord: ${contact}\n` : ''}Edition: ${q.get('edition') || 'mini'}\nTab: ${a.tab || 'settings'}\nMining: ${m.on ? `${m.state} ${m.mode} ${m.threads} threads` : 'off'}\nScience: ${q.get('gpu') || 'on'} task running bundled\nChain: goosecoin-3-test ${st.height} light\nCPU: 16 threads\nUptime: ${Math.floor(up / 60)} min\n${log ? `\nRecent log (3 lines, scrubbed):\n${log}\n` : ''}` }; }
+      if (st.mining.mode === 'alone') throw err('Reports go through your goose pool.'); const f = q.get('report');
+      if (f === 'closed') throw err('The report desk of your goose pool is closed. Try again later.'); if (f === 'many') throw err('The report desk is busy. Try again later.'); return { id: '0FA2' }; },
+    'message.verify': a => unarmor(a.proof),
+    'mining.status': () => mining(),
+    // the Pool tab: made-up numbers in the shapes of pool.stats and pool.team. &team=0: the pool has not read the team yet; &pool=old: an older pool, none of the new numbers
+    // pool.stats has the hourly rows (a gentle wave), the luck of the day, the newest pool blocks (one is this wallet's) and what was paid
+    'pool.stats': () => { const day = st.height % 2880, list = [st.address, ...others].map((address, i) => { const d = Math.round(2600 * Math.pow(0.6, i)) + i; return { address, you: i === 0, shares: { day: d, week: d * 5, all: d * 9 }, blocks: { day: d >> 8, week: (d * 5) >> 8, all: (d * 9) >> 8 }, uptime: { day: Math.max(0.3, 0.97 - i * 0.14), week: Math.max(0.2, 0.9 - i * 0.15) }, last_share: now() - 20 * (i + 1), hashrate: i === 2 ? null : Math.round(48000 * Math.pow(0.55, i)), cut: i === 3 ? null : i === 0 ? 0.14 : Math.round(1000 * 0.3 * Math.pow(0.55, i)) / 1000 }; });
+      return { time: now(), hashrate: 312400, miners: list.length, sessions: list.length + 2, miners_all_time: 58, window_shares: 437, blocks_found: 7400 + st.height, shares: { day: 18240, week: 96512, all: 141880 }, blocks: { day, week: 5120 + day, all: 7400 + st.height }, list, ...(q.get('pool') === 'old' ? {} : poolMore()) }; },
+    'pool.team': () => { if (q.get('team') === '0') return { ready: false }; const day = Math.floor(now() / 86400), rk = [58, 55, 51, 49, 44, 41, 37], history = rk.map((rank, i) => ({ day: day - 6 + i, rank, teams: 80, credit: 11504327 - (6 - i) * 900000 })).slice(q.get('team') === '1' ? -1 : 0);
+      return { ready: true, team: 79, rank: 37, rank_recent: 28, teams: 80, credit: 11504327, recent_credit: 910075, gap_ahead: 1231711, created: 1795981784, updated: now() - 1260, first: history[0], history }; },
+    // the GPUs on team 79, in the shape of pool.science (sorted by credit an hour). &gpus=0: the pool has not read them yet
+    'pool.science': () => { const gq = q.get('gpus'); if (gq === '0') return { ready: false }; if (gq === 'missing') return { ready: false, missing: true }; if (gq === 'none') return { ok: true, team: 79, ready: true, time: now(), updated: now(), count: 0, workers: [] }; if (gq === 'err') throw err('the goose pool did not answer'); const d0 = Math.floor(now() / 86400) * 86400,
+        w = [['NVIDIA GeForce RTX 4090', 1284000.4, 41200000, 0], ['NVIDIA GeForce RTX 4070 Ti SUPER', 912300, 18800000, 0], ['AMD Radeon RX 7900 XTX', 640250.7, 9210000, 1], ['NVIDIA GeForce RTX 3060', 218400, 12400000, 0], ['NVIDIA GeForce GTX 1660 SUPER', 96.4, 3120000, 3], [null, 41.9, 880000, null], ['Intel Arc A770', 12.3, 140000, 6]].map(([gpu, h, credit, d]) => ({ gpu, credit: Math.round(credit), credit_hour: h, last_seen: d == null ? null : d0 - d * 86400 }));
+      return { ok: true, team: 79, ready: true, time: now(), updated: now() - 1260, count: 143, workers: w }; },
+    'mining.set': a => { if (typeof a.on !== 'boolean') throw err('mining.set needs on: true or false.'); st.mining.on = a.on; if (a.threads != null) st.mining.threads = Math.max(1, Math.min(st.mining.max_threads, a.threads | 0)); return mining(); },
+    'chain.status': () => ({ height: st.height, synced: !syncing(), peers: mini() ? null : syncing() ? 3 : 8, source: mini() ? POOL_URL : 'your node', block_seconds: 30, tip_time: st.tip }),
+    // the Explorer's reads: made-up blocks, the same shapes as the real wallet (UI-CONTRACT.md "The chain")
+    'chain.blocks': a => { const n = a.count == null ? 10 : a.count; if (a.before != null && !(Number.isInteger(a.before) && a.before >= 1)) throw err('before is a height above 0: the blocks under it are listed.'); const top = a.before != null ? a.before - 1 : st.height;
+      if (!Number.isInteger(n) || n < 1 || n > 20) throw err('count is a whole number from 1 to 20.');
+      const blocks = []; for (let h = top; h >= 0 && h > top - n && h <= st.height; h--) blocks.push(mockBlock(h));   // above the tip there is nothing, as in the wallet
+      return { blocks, next_before: blocks.length && blocks[blocks.length - 1].height > 0 ? blocks[blocks.length - 1].height : null }; },
+    'chain.block': a => { const h = a.height != null ? a.height : parseInt(String(a.id || '').toLowerCase().slice(0, 8), 16);
+      if (!Number.isInteger(h) || h < 0 || h > st.height) throw err('No such block on the chain.');
+      const b = mockBlock(h); return Object.assign(b, { prev: hexOf(h - 1), confirmations: st.height - h + 1, size_bytes: 600 + 330 * b.tx_count,
+        txs: Array.from({ length: b.tx_count }, (_, i) => mockTx(h, i)) }); },
+    // a send is "mined" when its id is one of a made-up block's sends, "waiting" when the id ends in ee, else "unknown"
+    'chain.tx': a => { if (!/^[0-9a-f]{64}$/i.test(String(a.id || ''))) throw err('An id is 64 letters and digits (0 to 9, a to f).');
+      const id = a.id.toLowerCase(), h = parseInt(id.slice(0, 8), 16), i = parseInt(id.slice(63), 16), b = Number.isInteger(h) && h >= 1 && h <= st.height ? mockBlock(h) : null;
+      if (!b || i >= b.tx_count || mockTx(h, i).id !== id) return { id, status: id.endsWith('ee') ? 'waiting' : 'unknown' };
+      return Object.assign(mockTx(h, i), { status: 'mined', time: b.time, confirmations: st.height - h + 1 }); },
+    'settings.get': () => settings(),
+    'settings.set': a => { if (a.threads != null) st.mining.threads = Math.max(1, Math.min(st.mining.max_threads, a.threads | 0));
+      if (a.proxy != null) { const p = String(a.proxy).trim(); if (p && !/^(socks5|http):\/\/[^\s:/]+:\d{1,5}$/.test(p)) throw err('A proxy looks like socks5://host:port or http://host:port.'); st.settings.proxy = p; }
+      if (a.start_mining != null) st.settings.start_mining = !!a.start_mining;
+      if (a.mining_toasts != null) { if (typeof a.mining_toasts !== 'boolean') throw err('mining_toasts is true or false.'); st.settings.mining_toasts = a.mining_toasts; }
+      if (a.idle_lock != null) { if (typeof a.idle_lock !== 'boolean') throw err('idle_lock is true or false.'); st.settings.idle_lock = a.idle_lock; }
+      if (a.keep_in_tray != null) { if (typeof a.keep_in_tray !== 'boolean') throw err('keep_in_tray is true or false.'); st.settings.keep_in_tray = a.keep_in_tray; }
+      if (a.own_node != null) { if (typeof a.own_node !== 'boolean') throw err('own_node is true or false.');
+        if (O.nodefail && a.own_node) throw err('Your own node could not start: its port is already in use on this PC. The wallet stays in light mode.');
+        if (a.own_node === mini()) { if (!a.own_node && !st.settings.pool_url) throw err('light mode needs a goose pool: type its address in the Mine tab first'); O.edition = a.own_node ? 'full' : 'mini'; O.mode = st.mining.mode = a.own_node ? fullMode : 'pool'; st.syncUntil = a.own_node ? Date.now() + 9000 : 0; if (st.wallet === 'open') setTimeout(() => emit('balance', balance()), 0); } }
+      if (a.pool_url != null) { const u = String(a.pool_url).trim().replace(/\/+$/, ''); if (mini()) throw err('light mode always uses a goose pool. Turn on Run my own node in Settings to change it.');
+        if (u && !/^(https:\/\/[a-z0-9.-]+|http:\/\/(localhost|127(\.\d+){3}|\[::1\]))(:\d{1,5})?$/.test(u)) throw err("a goose pool's address looks like https://pool.example.org (no path, no user name, lowercase)");
+        st.settings.pool_url = u; st.mining.mode = O.mode = u ? 'pool' : 'alone'; }
+      return settings(); },
+    'science.status': () => science(),
+    'science.link': a => { need('open'); const s = st.sci, v = a.user_id; let u = 0;
+      if (v != null) { u = typeof v === 'number' ? v : typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;
+        if (!(Number.isInteger(u) && u >= 1 && u <= 4294967295)) throw err('a Kessler user ID is a whole number, 1 or more (it is on your Kessler account page)'); }
+      if (u && s.seen != null && u !== s.seen && !(s.moveTo && s.moveTo === s.allow)) throw err(`Kessler@Home user ${s.seen} pays this wallet, and a wallet is paid by one Kessler user at most: link user ${u} to another wallet`);
+      s.timers.forEach(clearTimeout); s.timers = []; s.want = u; s.heard = '';
+      if (u && u !== s.seen && O.fetchers) s.timers = [setTimeout(() => { s.heard = 'code not seen yet'; }, 5000), setTimeout(linkShows, 20000)];
+      return science(); },
+    'science.sign_in': a => { const s = st.sci;
+      if (O.client !== 'bundled') throw err('This wallet has no BOINC of its own on this PC, so it cannot sign you in. Use the BOINC you have.');
+      const email = String(a.email || '').trim(), pw = String(a.password || '');
+      if (!email || !pw) throw err('Type the email and the password of your Kessler@Home account.');
+      if (s.acct === 'working') throw err('A sign-in is running. Wait for it to end.');
+      s.acct = 'working'; s.setup = 'Signing in to Kessler@Home...';
+      setTimeout(() => { if (pw === 'wrong') { s.acct = 'failed'; s.setup = 'Kessler@Home says the email or the password is wrong.'; return; }
+        s.acct = 'signed in'; s.acctName = email.split('@')[0].slice(0, 20) || 'goose-fan'; s.team = 'joined'; s.setup = ''; }, 2500);
+      return science(); },
+    'science.sign_in_key': a => { const s = st.sci;
+      if (O.client !== 'bundled') throw err('This wallet has no BOINC of its own on this PC.');
+      const k = String(a.key || '').trim();
+      if (!/^(\d{1,12}_)?[0-9a-f]{32}$/.test(k)) throw err('That does not look like a Kessler@Home account key.');
+      if (s.acct === 'working') throw err('A sign-in is running. Wait for it to end.');
+      s.acct = 'working'; s.setup = 'Asking Kessler@Home...';
+      setTimeout(() => { s.acct = 'signed in'; s.acctName = 'goose-fan'; s.team = 'joined'; s.setup = ''; }, 2500);
+      return science(); },
+    'science.use_installed_account': () => { const s = st.sci;
+      if (O.client !== 'bundled') throw err('This wallet has no BOINC of its own on this PC.');
+      if (!O.installed) throw err('no Kessler@Home account in the BOINC on this PC could be read: sign in here instead');
+      if (s.acct === 'working') throw err('A sign-in is running. Wait for it to end.');
+      s.acct = 'working'; s.setup = 'Reading the account from your BOINC...';
+      setTimeout(() => { s.acct = 'signed in'; s.acctName = 'goose-fan'; s.team = 'joined'; s.setup = ''; }, 2500);
+      return science(); },
+    'science.join_team': () => { const s = st.sci; if (O.client !== 'bundled' || s.acct !== 'signed in') throw err('Sign in to Kessler@Home first.'); s.team = 'joined'; return science(); },
+    'science.sign_out': () => { const s = st.sci; if (O.client !== 'bundled') throw err('This wallet has no BOINC of its own on this PC.'); s.acct = 'none'; s.acctName = null; s.team = 'not joined'; s.setup = ''; s.gpu = 'off'; s.paused_until = null; return science(); },
+    'science.allow_move': a => { st.sci.allow = a.to == null ? '' : check(a.to); return science(); },
+    'science.set': a => { const s = st.sci;
+      if (a.gpu != null) { if (a.gpu !== 'on' && a.gpu !== 'off') throw err('GPU science is either on or off.'); s.gpu = a.gpu; s.paused_until = null; }
+      if (a.pause_hours != null) { const h = Number(a.pause_hours); if (!(h >= 0 && h <= 24)) throw err('A pause is 1 to 24 hours.'); if (h === 0) { if (s.gpu === 'paused') s.gpu = 'on'; s.paused_until = null; } else if (s.gpu !== 'off') { s.gpu = 'paused'; s.paused_until = now() + Math.round(h * 3600); } }
+      if (a.pause_on_battery != null) s.pause_on_battery = !!a.pause_on_battery;
+      if (a.temp_limit_c != null) { const t = Number(a.temp_limit_c); if (!(t >= 60 && t <= 95)) throw err('The heat limit is 60 to 95 degrees.'); s.temp_limit_c = Math.round(t); }
+      if (a.gpu_pct != null) { const g = a.gpu_pct; if (!Number.isInteger(g) || g < 30 || g > 100) throw err('GPU work is 30 to 100 percent.'); s.gpu_pct = g; }
+      return science(); },
+    'update.check': () => { if (Date.now() - upd.last >= LOOK_GAP) upLook(); return upStatus(); },
+    'update.now': () => { if (O.update === 'off') throw err(upd.note);
+      if (upd.busy) throw err('the wallet is looking for updates right now: try again in a moment');
+      if (upd.state === 'waiting' && !upd.hand_ok) throw err('the release key moved less than a week ago: this version installs by itself when the week is over');
+      if (upd.done) throw err('that version is already installed: the wallet restarts into it when no send is on its way');
+      if (!upd.latest) throw err('there is no newer version to install');
+      upd.busy = true; upd.last = Date.now(); upSet({ state: 'installing' }); upd.timer = setTimeout(upInstalled, 4000); return upStatus(); },
+  };
+
+  window.goose = {
+    call: (name, args = {}) => new Promise((ok, no) => setTimeout(() => { try { const fn = API[name]; if (!fn) throw err(`The wallet has no command called ${name}.`); ok(JSON.parse(JSON.stringify(Object.assign({ ok: true }, fn(args || {}))))); } catch (e) { no(e); } }, name === 'settings.set' && args && args.own_node != null ? 2500 : O.slow ? 900 : 60 + Math.random() * 90)),
+    on: (ev, fn) => { (subs[ev] = subs[ev] || []).push(fn); },
+  };
+
+  /* ---- time passes: a block every 30 s (6 s with fast=1), mining news every 3 s ---- */
+  setInterval(() => {
+    st.height++; st.tip = now(); let changed = false;
+    for (const it of st.items) if (it.status === 'on its way' && !it._stuck && Date.now() - it._at > 2500) {
+      if (it._refuse) { refuse(it, 'BAD_NONCE'); continue; }
+      it.status = 'in block ' + st.height; it.height = st.height; emit('landed', { id: it.id, height: st.height }); changed = true; }
+    const m = st.mining, live = st.wallet !== 'none' && m.on && mstate() === 'mining';
+    const add = (kind, amt) => { st.items.unshift({ kind, amount_goose: amt, other: null, id: null, height: st.height, time: now(), status: 'in block ' + st.height }); st.balance += toBase(amt); changed = true; };
+    if (live && m.mode === 'alone' && st.height % 4 === 0) { m.blocks++; add('mined', '2.1748'); }
+    if (live && m.mode === 'pool' && st.height % 5 === 0) { add('pool', (3 + Math.random() * .3).toFixed(4)); add('vault', (1.7 + Math.random() * .2).toFixed(4)); }
+    emit('block', { height: st.height, time: st.tip }); if (changed && st.wallet === 'open') emit('balance', balance());
+  }, O.fast ? 6000 : 30000);
+  setInterval(() => { const m = st.mining; if (!m.on) return; if (m.mode === 'pool' && mstate() === 'mining' && Math.random() < .45) m.shares++; emit('mining', mining()); }, 3000);
+
+  /* ---- a small dev bar to flip the switches ---- */
+  if (O.bar) addEventListener('DOMContentLoaded', () => {
+    const bar = document.createElement('details'); bar.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:99;font:12px system-ui;background:#2B2A3A;color:#FFFDF7;border-radius:10px;padding:4px 9px;max-width:230px;opacity:.92';
+    const sel = (k, list) => `<label style="display:flex;justify-content:space-between;gap:8px;margin:4px 0">${k}<select name="${k}">${list.map(v => `<option${String(O[k]) === v || (O[k] === true && (v === '1' || v === '16')) || (O[k] === false && v === '0') ? ' selected' : ''}>${v}</option>`).join('')}</select></label>`;
+    bar.innerHTML = `<summary style="cursor:pointer">dev mock</summary><form>${sel('edition', ['full', 'mini'])}${sel('wallet', ['open', 'locked', 'none'])}${sel('protected', ['1', '0'])}${sel('mode', ['pool', 'alone'])}${sel('gpu', ['on', 'off', 'paused'])}${sel('battery', ['0', '1'])}${sel('link', ['none', 'waiting', 'linked', 'move', 'switch'])}${sel('fast', ['0', '1'])}${sel('fee', ['normal', 'high'])}${sel('refuse', ['0', '1'])}${sel('pending', ['0', '16'])}${sel('nodefail', ['0', '1'])}${sel('update', ['uptodate', 'off', 'waiting', 'keymove', 'installing', 'installed', 'offline', 'failed', 'refused', 'withdrawn'])}${sel('withdrawn', ['0', '1'])}<button style="margin:4px 0;width:100%">Reload with these</button></form><p style="margin:4px 0">Password: <b>goose</b>. An address to send to:</p><p style="margin:0 0 4px;word-break:break-all;user-select:all;font-family:monospace">${others[0]}</p>`;
+    const b2 = (t, fn) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.style.cssText = 'margin:0 4px 4px 0'; b.addEventListener('click', fn); bar.append(b); };
+    b2('Lock from outside', () => window.gooseMock.lock());
+    const toRes = a => { document.querySelector('[data-act="send"]').click(); const f = document.getElementById('s-to'); f.value = a; f.dispatchEvent(new Event('input', { bubbles: true })); };
+    b2('Send to burn', () => toRes(BURN_A)); b2('Send to pool', () => toRes(POOL_A)); b2('Refuse a send', () => window.gooseMock.refuse());
+    b2('Kessler: link shows', () => window.gooseMock.linkShows()); b2('Kessler: move asked', () => window.gooseMock.move()); b2('Kessler: move gone', () => window.gooseMock.moveGone());
+    bar.querySelector('form').addEventListener('submit', e => { e.preventDefault(); location.search = '?' + new URLSearchParams(new FormData(e.target)).toString(); });
+    document.body.append(bar);
+  });
+  window.gooseMock = { addresses: others, burn: BURN_A, pool: POOL_A, state: st, opened, update: upSwitch, linkShows, proof: (text, address = others[0]) => armor(msgText(text), address), move: linkMove, moveGone: () => { st.sci.moveTo = null; },
+    lock: () => { if (st.wallet === 'open') st.wallet = 'locked'; },
+    forget: () => { st.wallet = 'none'; st.address = null; st.protected = false; st.passphrase = false; st.items = []; st.balance = st.held = st.drip = 0n; },
+    refuse: (code = 'BAD_NONCE') => refuse(waiting().filter(x => !x._stuck).pop() || waiting().pop(), code) };
+})();

@@ -1,0 +1,85 @@
+"""Pin goosecoin-3 for launch: its GENESIS_TIME and the three constants of 06 §2 it gives.
+
+    python3 -I node/tools/pin_launch.py --genesis-time SECONDS            # print what it would write
+    python3 -I node/tools/pin_launch.py --genesis-time SECONDS --write    # write it
+
+The launch keys are built in already (spec/launch-keys.json). This sets the one value left, in the three
+places that hold it, and publishes the constants the Python reference computes for it:
+
+- node/crates/goose-rules/src/pinned.rs: LAUNCH_GENESIS_TIME and goosecoin-3's row of PINNED
+- chain3/goose3/params.py: LAUNCH_GENESIS_TIME
+- spec/06-parameters.md §2: goosecoin-3's constants table
+
+From then on goosenode and the wallet start goosecoin-3 (and only with exactly these values), and the
+wallet joins it by default. The Rust tests rebuild the constants from the Rust rules and compare them,
+so a pin the two implementations disagree on fails CI. Needs chain3/native/build.sh (ML-DSA library).
+"""
+import argparse
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "chain3"))
+
+PINNED = os.path.join(ROOT, "node", "crates", "goose-rules", "src", "pinned.rs")
+PARAMS = os.path.join(ROOT, "chain3", "goose3", "params.py")
+SPEC = os.path.join(ROOT, "spec", "06-parameters.md")
+
+
+def constants(t):
+    from goose3 import params as P
+    p = P.get_params("goosecoin-3", genesis_time=t)
+    return p.PARAMS_HASH.hex(), p.genesis_state_root.hex(), p.CHAIN_ID.hex()
+
+
+def sub1(pattern, repl, text, what):
+    new, n = re.subn(pattern, repl, text, count=1, flags=re.S)
+    if n != 1:
+        raise SystemExit(f"could not find {what}")
+    return new
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--genesis-time", type=int, required=True, help="seconds since 1970 (UTC)")
+    ap.add_argument("--write", action="store_true")
+    a = ap.parse_args()
+    t = a.genesis_time
+    if not 1_700_000_000 < t < 4_000_000_000:
+        raise SystemExit("--genesis-time looks wrong: give seconds since 1970")
+    ph, root, cid = constants(t)
+    import datetime
+    when = datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    rs = open(PINNED, encoding="utf-8").read()
+    rs = sub1(r"pub const LAUNCH_GENESIS_TIME: u64 = [0-9_]+;", f"pub const LAUNCH_GENESIS_TIME: u64 = {t};",
+              rs, "LAUNCH_GENESIS_TIME in pinned.rs")
+    row = (f'("goosecoin-3",\n        Pinned::Yes(Pin {{\n            params_hash: "{ph}",\n'
+           f'            first_state_root: "{root}",\n            chain_id: "{cid}",\n        }}),\n    )')
+    rs = sub1(r'\("goosecoin-3",\s*Pinned::(NotYet|Yes\(Pin \{[^}]*\}\),\s*)\)', row, rs, "goosecoin-3's row of PINNED")
+
+    py = open(PARAMS, encoding="utf-8").read()
+    py = sub1(r"\nLAUNCH_GENESIS_TIME = (None|[0-9_]+)\n", f"\nLAUNCH_GENESIS_TIME = {t}\n", py,
+              "LAUNCH_GENESIS_TIME in params.py")
+
+    md = open(SPEC, encoding="utf-8").read()
+    table = (f"The constants of goosecoin-3, for its launch values: those of §1 with the launch keys of\n"
+             f"[launch-keys.json](launch-keys.json), `GENESIS_TIME` {t:,} ({when}), `GENESIS_HEIGHT` 0 and\n"
+             f"the empty first state:\n\n| constant | value |\n|---|---|\n| `PARAMS_HASH` | `{ph}` |\n"
+             f"| root of the first state | `{root}` |\n| `CHAIN_ID` | `{cid}` |\n")
+    md = sub1(r"(<!-- launch pin:[^\n]*-->\n).*?(<!-- end launch pin -->)", lambda m: m.group(1) + table + m.group(2),
+              md, "the launch pin markers in 06 §2")
+
+    print(f"goosecoin-3 GENESIS_TIME {t} ({when})\n  PARAMS_HASH {ph}\n  root        {root}\n  CHAIN_ID    {cid}")
+    if a.write:
+        for path, text in ((PINNED, rs), (PARAMS, py), (SPEC, md)):
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        print("written: pinned.rs, params.py, 06-parameters.md")
+    else:
+        print("(not written: add --write)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,718 @@
+"""The fetcher B oracle: 08 §9 and §10 on the test network of fetchers/PROTOCOL.md."""
+import collections
+import hashlib
+import json
+import os
+import threading
+import time
+
+from goose3 import codec, crypto, get_params, science
+from goose3.codec import _Reader, _frame_snapshot
+
+from .. import wire
+from . import build, files
+from .chainview import ChainView
+from . import net
+from .net import Clock, Sender, request
+from .store import Store
+
+KNOB_DEFAULTS = {
+    "ready_delay": 1200, "turn_length": 300, "copy_life": 300, "export_period": 14400, "fetch_every": 120,
+    "future_limit": 600, "base_step": 120, "base_depth": 12, "request_life_blocks": 40320, "made_ahead": 12,
+    "per_sender_queue": 4, "fixed_set": True,
+}
+
+
+class FileInfo:
+    def __init__(self, export_time, fhash, lm, users, ready_delay, accepted):
+        self.export_time, self.file_hash, self.lm, self.users = export_time, fhash, lm, users
+        self.ready_at = lm + ready_delay
+        self.accepted = accepted
+
+
+class Copy:
+    """A signer's copy for one proposer: one export, one turn number."""
+
+    def __init__(self, proposer, key, taken, rs):
+        self.proposer, self.key, self.taken = proposer, key, taken
+        self.rs = rs                         # the fixed set, plus what the proposer sends in this turn
+        self.sent = set()                    # hashes of records the proposer sent in this turn
+        self.answered = set()                # user IDs that earlier answers named
+        self.answer_sent = set()             # hashes of records earlier answers carried
+        self.props = {}                      # core -> Prop
+
+
+class Prop:
+    def __init__(self, msg, core, frm):
+        self.msg, self.core, self.frm = msg, core, frm
+        self.sig = bytes.fromhex(msg["sig"])
+        self.bhash = bytes.fromhex(msg["b_hash"])
+        self.recs = []
+        self.added = False
+        self.done = False
+        self.memo = None
+        self.last = None
+        self.owner = None
+        self.h = build.sha3(core + self.sig)
+        self.seen_vt = None
+
+
+class Fin:
+    def __init__(self, snap, core):
+        self.snap, self.core = snap, core
+        self.export_time = snap.export_time
+        self.sent_tip = None
+        self.peers_sent = False
+
+
+class Oracle:
+    def __init__(self, conf):
+        self.conf = conf
+        self.knobs = dict(KNOB_DEFAULTS)
+        self.knobs.update(conf.get("knobs", {}))
+        self.params = get_params(conf.get("net", "goosecoin-3-test"), genesis_time=conf["genesis_time"],
+                                 **dict(conf.get("params_overrides", {})))
+        self.clock = Clock.from_conf(conf["clock"])
+        self.pos = conf["position"]
+        self.pk, self.sk = crypto.wallet_keys(bytes.fromhex(conf["secret_hex"]))
+        self.lk = threading.RLock()
+        self.view = conf.get("view", "")
+        self.node = conf["node"].rstrip("/")
+        self.kessler = conf["kessler"].rstrip("/")
+        self.peers = {int(k): v for k, v in conf.get("peers", {}).items()}
+        self.data_dir = conf["data_dir"]
+        os.makedirs(self.data_dir, exist_ok=True)
+        self._ev = open(os.path.join(self.data_dir, "events.jsonl"), "a", buffering=1)
+        self._evlk = threading.Lock()
+        self.chain = ChainView(self.params, self.node, self.view)
+        self.sender = Sender(self.pos)
+        self.files = {}
+        self.newest = 0
+        self.store = Store(self, os.path.join(self.data_dir, "records.json"))
+        self.inbox = collections.deque()
+        self.copies = {}
+        self.pt = None
+        self.sigs = {}
+        self.finished = {}
+        self.ready_logged = set()
+        self.abuse_logged = set()
+        self.seen = None
+        self.live_count = 0
+        self.pending = {}
+        self.stop = False
+
+    # ------------------------------------------------------------ small things
+    def log(self, ev, **kw):
+        d = {"ev": ev, "vt": self.clock.now()}
+        d.update(kw)
+        with self._evlk:
+            self._ev.write(json.dumps(d) + "\n")
+
+    @property
+    def tip(self):
+        return self.chain.tip
+
+    def newest_users(self):
+        f = self.files.get(self.newest)
+        return f.users if f is not None else None
+
+    def tip_time(self):
+        return self.chain.tip_time()
+
+    def my_position(self):
+        _, keys = self.chain.oracles()
+        for i, k in enumerate(keys):
+            if k == self.pk:
+                return i
+        return None
+
+    def passon(self, rec):
+        """08 §10.3: a record taken or set aside goes once to the other oracles."""
+        msg = {"records": [{"type": rec.kind, "hex": rec.raw.hex()}]}
+        for j in self.peers:
+            self.send_peer(j, "/oracle/records", msg)
+
+    def send_peer(self, j, path, obj):
+        """One message to oracle j, signed for the wire (PROTOCOL.md 3a)."""
+        url = self.peers.get(j)
+        if url:
+            self.sender.post(url + path, obj,
+                             headers=wire.sign_headers(self.params, self.sk, self.pos, j, path, obj))
+
+    def send_all(self, path, obj):
+        for j in self.peers:
+            self.send_peer(j, path, obj)
+
+    def verify(self, rec):
+        return self.store.verify(rec)
+
+    # ------------------------------------------------------------ fetch (08 §9 Fetch)
+    def fetch_once(self):
+        now = self.clock.now()
+        r = request("GET", self.kessler + "/stats/tables.xml", limit=wire.MAX_TABLES_FILE)
+        if r is None or r[0] != 200:
+            return
+        ut = files.read_update_time(r[2])
+        lm_t = files.http_time(r[1].get("last-modified"))
+        if ut is None or lm_t is None:
+            return
+        with self.lk:
+            if ut <= self.newest or ut in self.files:
+                return
+        if ut > now + self.knobs["future_limit"]:
+            self.log("files_rejected", export_time=ut, why="update_time too far ahead")
+            return
+        r = request("GET", self.kessler + "/stats/user.gz", timeout=30, limit=wire.MAX_USER_GZ)
+        if r is None or r[0] != 200:
+            return
+        lm_u = files.http_time(r[1].get("last-modified"))
+        if lm_u is None or lm_u < lm_t:
+            return                                       # still being written: try again later
+        try:
+            raw = wire.gunzip(r[2])
+        except Exception:
+            return
+        try:
+            users = files.read_users(raw)
+        except Exception as e:
+            self.log("files_rejected", export_time=ut, why="not usable: %s" % (e,))
+            return
+        fh = files.file_hash(raw)
+        with self.lk:
+            if ut <= self.newest:
+                return
+            fi = FileInfo(ut, fh, lm_u, users, self.knobs["ready_delay"], self.clock.now())
+            self.files[ut] = fi
+            self.newest = ut
+            for e in sorted(self.files)[:-3]:
+                del self.files[e]
+            self.store.new_export()
+            self.live_count += 1
+            self.log("files", export_time=ut, file_hash=fh.hex(), users_in_file=len(users))
+
+    def fetch_loop(self):
+        while not self.stop:
+            try:
+                self.fetch_once()
+            except Exception as e:
+                self.log("error", where="fetch", what=repr(e))
+            time.sleep(max(0.05, self.clock.real(self.knobs["fetch_every"])))
+
+    def chain_loop(self):
+        while not self.stop:
+            try:
+                self.chain.sync(self.lk)
+                if self.chain.error:
+                    self.log("error", where="chain", what=self.chain.error)
+                    self.chain.error = None
+            except Exception as e:
+                self.log("error", where="chain", what=repr(e))
+            time.sleep(0.15)
+
+    def tick_loop(self):
+        while not self.stop:
+            try:
+                self.tick()
+                self.store.save()
+            except Exception as e:
+                import traceback
+                self.log("error", where="tick", what=repr(e), tb=traceback.format_exc()[-800:])
+            time.sleep(0.05)
+
+    # ------------------------------------------------------------ messages in
+    def post_in(self, kind, msg, frm):
+        with self.lk:
+            self.inbox.append((kind, msg, frm))
+
+    def _drain(self):
+        while self.inbox:
+            kind, msg, frm = self.inbox.popleft()
+            try:
+                if kind == "proposal":
+                    self._on_proposal(msg, frm)
+                elif kind == "answer":
+                    self._on_answer(msg, frm)
+                elif kind == "signature":
+                    self._on_signature(msg)
+                elif kind == "snapshot":
+                    self._on_snapshot(msg)
+                elif kind == "records":
+                    self._on_records(msg, frm)
+            except Exception as e:
+                self.log("error", where="inbox:" + kind, what=repr(e))
+
+    def _valid_oracle(self, j):
+        mp = self.my_position()
+        _, keys = self.chain.oracles()
+        return isinstance(j, int) and 0 <= j < len(keys) and j != mp
+
+    def _on_records(self, msg, frm):
+        if not self._valid_oracle(frm):
+            return
+        for r in msg.get("records", []):
+            try:
+                self.store.submit(r["type"], bytes.fromhex(r["hex"]), "oracle:%d" % frm, wait=0)
+            except Exception:
+                pass
+
+    def _decode_recs(self, lst):
+        out = []
+        for r in lst:
+            try:
+                out.append(build.decode(r["type"], bytes.fromhex(r["hex"])))
+            except Exception:
+                out.append(None)
+        return out
+
+    # ------------------------------------------------------------ turns
+    def _turn(self, now):
+        """(E, F, t) of the newest export if its turns have started and not ended."""
+        F = self.files.get(self.newest)
+        if F is None:
+            return None
+        if self.chain.tip_state().sci.last_export >= F.export_time:
+            return None
+        if now < F.ready_at:
+            return None
+        return F.export_time, F, int((now - F.ready_at) // self.knobs["turn_length"])
+
+    def tick(self):
+        with self.lk:
+            now = self.clock.now()
+            self._drain()
+            key = (self.chain.version, self.newest, self.live_count)
+            for cp in list(self.copies.values()):
+                if now - cp.taken >= self.knobs["copy_life"]:
+                    self._drop_copy(cp, "life")
+            if key != self.seen:
+                self.store.sweep()
+            self._handin_finished()
+            F = self.files.get(self.newest)
+            if F is not None and now >= F.ready_at and F.export_time not in self.ready_logged:
+                self.ready_logged.add(F.export_time)
+                self.log("ready", export_time=F.export_time)
+            if key != self.seen or any(not p.done for c in self.copies.values() for p in c.props.values()):
+                self._work_all(now)
+            tt = self._turn(now)
+            mp = self.my_position()
+            if tt is None or mp is None:
+                self.pt = None
+            else:
+                E, F, t = tt
+                _, keys = self.chain.oracles()
+                owner = (E // self.knobs["export_period"] + t) % len(keys)
+                if owner != mp:
+                    self.pt = None
+                else:
+                    if self.pt is None or self.pt["key"] != (E, t):
+                        rs = self.store.held_set()
+                        self.pt = {"key": (E, t), "E": E, "t": t, "rs": rs, "base": None, "base_id": None,
+                                   "last_core": None, "seen": None, "ans": {}}
+                        self.log("copy", role="proposer", export_time=E, t=t, proposer=mp, records=rs.count())
+                    if self.pt["seen"] != key:
+                        self._propose(self.pt, F)
+            self.seen = key
+
+    # ------------------------------------------------------------ the records of a turn
+    def _recset(self, rs):
+        if self.knobs["fixed_set"]:
+            return rs
+        return rs.merged(self.store.held_set())
+
+    # ------------------------------------------------------------ propose
+    def _finished_passing(self, E):
+        for f in self.finished.values():
+            if f.export_time == E and self._passes(f.snap):
+                return True
+        return False
+
+    def _passes(self, snap):
+        try:
+            t = max(int(self.clock.now()), self.tip_time() + 1)
+            science.check_snapshot(self.params, self.chain.tip_state(), snap, self.tip + 1, t, verify_sigs=False)
+            return True
+        except Exception:
+            return False
+
+    def _base_for(self, pt):
+        ch = self.chain
+        b = pt["base"]
+        if b is not None and ch.id_at(b) == pt["base_id"] and ch.state_at(b) is not None \
+                and (ch.last_mark() is None or ch.last_mark() <= b) \
+                and ch.tip - b < self.params.SNAP_AGE_BLOCKS:
+            return b
+        b = ch.choose_base(self.knobs["base_step"], self.knobs["base_depth"])
+        pt["base"] = b
+        pt["base_id"] = ch.id_at(b) if b is not None else None
+        return b
+
+    def _build(self, E, F, b, rs):
+        S = self.chain.state_at(b)
+        return build.build_core(self.params, S, b, F.users, E, F.file_hash, self._recset(rs), self.tip,
+                                self.verify, self.knobs["request_life_blocks"]), S
+
+    def _propose(self, pt, F, answer_from=None, uids=None):
+        E = pt["E"]
+        pt["seen"] = (self.chain.version, self.newest, self.live_count)
+        if self._finished_passing(E) and answer_from is None:
+            return
+        b = self._base_for(pt)
+        if b is None:
+            return
+        built, S = self._build(E, F, b, pt["rs"])
+        core = built.core
+        sig = crypto.sign(self.sk, self.params.CHAIN_ID + core, self.params.CTX_SNAP)
+        mp = self.my_position()
+        self._abuse(E, built, S, b)
+        self._add_sig(core, mp, sig)
+        recs = {r.h: r for r in built.recs}
+        if answer_from is None:
+            if core == pt["last_core"]:
+                return
+            to = sorted(self.peers)
+        else:
+            to = [answer_from]
+            for r in pt["rs"].for_uids(uids or ()):
+                recs[r.h] = r
+        pt["last_core"] = core
+        pt.setdefault("proposed", set()).add(core)
+        msg = {"export_time": E, "t": pt["t"], "core": core.hex(), "sig": sig.hex(),
+               "b_hash": self.chain.id_at(b).hex(),
+               "records": [{"type": r.kind, "hex": r.raw.hex()} for r in recs.values()]}
+        for j in to:
+            self.send_peer(j, "/oracle/proposal", msg)
+        self.log("propose", export_time=E, t=pt["t"], base_height=b, core_sha3=build.sha3(core).hex(),
+                 confirms=len(built.confirms), entries=len(built.entries), to=to)
+
+    def _on_answer(self, msg, frm):
+        pt = self.pt
+        if pt is None or not self._valid_oracle(frm):
+            return
+        if msg.get("export_time") != pt["E"] or msg.get("t") != pt["t"]:
+            return
+        try:
+            core = bytes.fromhex(msg["core"])
+        except Exception:
+            return
+        if core not in pt.get("proposed", ()):
+            return                                       # an answer counts only for a core this turn proposed
+        for r in self._decode_recs(msg.get("records", [])):
+            if r is not None:
+                pt["rs"].add(r)
+                self.store.submit(r.kind, r.raw, "oracle:%d" % frm, wait=0)
+        F = self.files.get(pt["E"])
+        if F is None:
+            return
+        self._propose(pt, F, answer_from=frm, uids=set(msg.get("user_ids", [])))
+
+    def _abuse(self, E, built, S, b):
+        if E in self.abuse_logged:
+            return
+        self.abuse_logged.add(E)
+        self.log("abuse", export_time=E, first_links=built.first_links,
+                 first_links_low_credit=built.first_links_low, moves_waiting=built.moves_waiting,
+                 top_senders=self.store.top_senders())
+
+    # ------------------------------------------------------------ signer: check and sign
+    def _drop_copy(self, cp, why):
+        if self.copies.get(cp.proposer) is cp:
+            del self.copies[cp.proposer]
+        self.log("copy_dropped", export_time=cp.key[0], t=cp.key[1], proposer=cp.proposer, why=why)
+
+    def _on_proposal(self, msg, frm):
+        core = bytes.fromhex(msg["core"])
+        pc = build.parse_core(core)
+        if pc is None:
+            return
+        p = Prop(msg, core, frm)
+        p.seen_vt = self.clock.now()
+        # item 1 before anything is kept: the proposal is signed by the key whose turn its (E, t) names
+        t = msg.get("t")
+        _, keys = self.chain.oracles()
+        owner = None
+        if isinstance(t, int) and t >= 0 and keys and msg.get("export_time") == pc[3]:
+            owner = (pc[3] // self.knobs["export_period"] + t) % len(keys)
+        if owner is None or owner == self.my_position() \
+                or not crypto.verify(keys[owner], self.params.CHAIN_ID + core, self.params.CTX_SNAP, p.sig):
+            self.log("check", export_time=pc[3], t=t, proposer=owner, core_sha3=build.sha3(core).hex(),
+                     result="drop", item=1)
+            return
+        p.owner = owner
+        for c in self.copies.values():
+            p0 = c.props.get(p.h)
+            if p0 is not None and c.key == (pc[3], msg.get("t")):
+                # the same bytes again: its records may be new
+                p0.msg = msg
+                p0.added = False
+                p0.done = False
+                return
+        if p.h in self.pending:
+            return
+        self.pending[p.h] = p
+        # each proposer has its own few places, so one proposer's messages never push out another's
+        mine = [h for h, q in self.pending.items() if q.owner == owner]
+        for h in mine[:-self.PENDING_PER_PROPOSER]:
+            del self.pending[h]
+
+    PENDING_PER_PROPOSER = 16
+
+    def _work_all(self, now):
+        for h, p in list(self.pending.items()):
+            if self._work_new(h, p, now):
+                del self.pending[h]
+        for cp in list(self.copies.values()):
+            for core, p in list(cp.props.items()):
+                if not p.done:
+                    self._work(cp, p, now)
+
+    def _work_new(self, h, p, now):
+        """Item 1 and the copy. Returns True when the proposal has left the waiting list."""
+        pc = build.parse_core(p.core)
+        E = pc[3]
+        if p.msg.get("export_time") != E:
+            return True
+        if now - p.seen_vt > 2 * self.knobs["export_period"]:
+            return True
+        if E < self.newest:
+            return True                                            # item 2 can never pass
+        F = self.files.get(E)
+        if F is None or now < F.ready_at:
+            return False                                           # not ready for that export yet
+        t = p.msg.get("t")
+        _, keys = self.chain.oracles()
+        n = len(keys)
+        if not isinstance(t, int) or t < 0 or n == 0:
+            return True
+        owner = (E // self.knobs["export_period"] + t) % n
+        mp = self.my_position()
+        # item 1
+        if owner == mp or not crypto.verify(keys[owner], self.params.CHAIN_ID + p.core, self.params.CTX_SNAP, p.sig):
+            self.log("check", export_time=E, t=t, proposer=owner, core_sha3=build.sha3(p.core).hex(),
+                     result="drop", item=1)
+            return True
+        p.owner = owner
+        key = (E, t)
+        cp = self.copies.get(owner)
+        if cp is None or cp.key != key:
+            if cp is not None:
+                self._drop_copy(cp, "replaced")
+            rs = self.store.held_set()
+            cp = Copy(owner, key, now, rs)
+            self.copies[owner] = cp
+            self.log("copy", role="signer", export_time=E, t=t, proposer=owner, records=rs.count())
+        cp.props[p.h] = p
+        self._work(cp, p, now)
+        return True
+
+    def _check_log(self, p, E, t, result, item=None, user_ids=None):
+        memo = (result, item, tuple(user_ids) if user_ids is not None else None)
+        if p.memo == memo:
+            return
+        p.memo = memo
+        d = dict(export_time=E, t=t, proposer=p.owner, core_sha3=build.sha3(p.core).hex(), result=result)
+        if item is not None:
+            d["item"] = item
+        if user_ids is not None:
+            d["user_ids"] = list(user_ids)
+        self.log("check", **d)
+
+    def _work(self, cp, p, now):
+        pc = build.parse_core(p.core)
+        E, b = pc[3], pc[4]
+        t = cp.key[1]
+        ch = self.chain
+        # records of this proposal join the copy (everything the proposer has sent in this turn)
+        if not p.added:
+            p.added = True
+            p.recs = self._decode_recs(p.msg.get("records", []))
+            for r in p.recs:
+                if r is not None:
+                    cp.rs.add(r)
+                    cp.sent.add(r.h)
+                    self.store.submit(r.kind, r.raw, "oracle:%d" % cp.proposer, wait=0)
+        sig_state = (ch.version, self.newest, cp.rs.count(), self.live_count if not self.knobs["fixed_set"] else 0)
+        if p.last == sig_state:
+            return
+        p.last = sig_state
+        # item 2
+        F = self.files.get(E)
+        if F is None or F.file_hash != pc[5] or E != self.newest:
+            self._check_log(p, E, t, "drop", 2)
+            p.done = True
+            return
+        # item 3
+        P = self.params
+        if b % self.knobs["base_step"] != 0 or b < P.GENESIS_HEIGHT:
+            self._check_log(p, E, t, "drop", 3)
+            p.done = True
+            return
+        idb = ch.id_at(b)
+        if idb is None or idb != p.bhash or not (self.knobs["base_depth"] <= ch.tip - b < P.SNAP_AGE_BLOCKS) \
+                or (ch.last_mark() is not None and ch.last_mark() > b) or ch.state_at(b) is None:
+            self._check_log(p, E, t, "wait", 3)
+            return
+        # item 4
+        bad = False
+        for r in p.recs:
+            if r is None:
+                bad = True
+                break
+            if self.store.sigcheck(r) is not None:
+                bad = True
+                break
+        if bad:
+            self._check_log(p, E, t, "drop", 4)
+            p.done = True
+            return
+        if any(r.obj.made > ch.tip for r in p.recs):
+            self._check_log(p, E, t, "wait", 4)
+            return
+        # item 5. 08 §9 Check and sign (g, 2026-11-30, closes Q3b-2): a keep record this oracle holds
+        # now for a user whose waiting move the proposal completes joins the records of the turn, also
+        # when it came after the copy was taken. The build then differs and the answer carries it.
+        Sb = ch.state_at(b)
+        for (u, a, how) in pc[6]:
+            U = Sb.sci.users.get(u) if how == 0 else None
+            if U is None or U.move_to != a:
+                continue
+            kr = self.store.keep.get(u)
+            if (kr is not None and kr.h not in cp.rs.keeps.get(u, {}) and kr.obj.made <= ch.tip
+                    and kr.obj.made >= U.move_at - P.REBIND_BLOCKS and kr.obj.addr == U.addr):
+                cp.rs.add(kr)
+                self.log("keep_added", export_time=E, t=t, proposer=cp.proposer, user_id=u)
+        # item 5
+        built, S = self._build(E, F, b, cp.rs)
+        self._abuse(E, built, S, b)
+        if built.core == p.core:
+            sig = crypto.sign(self.sk, P.CHAIN_ID + p.core, P.CTX_SNAP)
+            p.done = True
+            self._check_log(p, E, t, "signed")
+            self.log("signed", export_time=E, t=t, proposer=cp.proposer, core_sha3=build.sha3(p.core).hex())
+            # 08 §9 Finished: "A signer has the proposer's signature from the proposal" (fix by the lead:
+            # without this a proposer that keeps the snapshot to itself held it back, N3b-2)
+            self._add_sig(p.core, cp.proposer, p.sig)
+            self._add_sig(p.core, self.my_position(), sig)
+            self.send_all("/oracle/signature", {"core": p.core.hex(), "position": self.my_position(),
+                                                "sig": sig.hex()})
+            return
+        theirs = build.parse_core(p.core)
+        mine = build.parse_core(built.core)
+        uids = build.differing_uids(theirs, mine)
+        recs = [r for r in cp.rs.for_uids(uids) if r.h not in cp.sent and r.h not in cp.answer_sent]
+        new_uids = uids - cp.answered
+        if new_uids or recs:
+            cp.answered |= uids
+            for r in recs:
+                cp.answer_sent.add(r.h)
+            self.send_peer(cp.proposer, "/oracle/answer",
+                           {"export_time": E, "t": t, "core": p.core.hex(), "user_ids": sorted(uids),
+                            "records": [{"type": r.kind, "hex": r.raw.hex()} for r in recs]})
+            self._check_log(p, E, t, "answer", 5, sorted(uids))
+        else:
+            self._check_log(p, E, t, "wait", 5)
+
+    # ------------------------------------------------------------ signatures and finishing
+    def _on_signature(self, msg):
+        core = bytes.fromhex(msg["core"])
+        pos = msg["position"]
+        sig = bytes.fromhex(msg["sig"])
+        _, keys = self.chain.oracles()
+        if not isinstance(pos, int) or not 0 <= pos < len(keys):
+            return
+        if build.parse_core(core) is None:
+            return
+        if not crypto.verify(keys[pos], self.params.CHAIN_ID + core, self.params.CTX_SNAP, sig):
+            return
+        self._add_sig(core, pos, sig)
+
+    def _add_sig(self, core, pos, sig):
+        if pos is None:
+            return
+        d = self.sigs.setdefault(core, {})
+        d[pos] = sig
+        if len(self.sigs) > 64:
+            for c in list(self.sigs)[:-32]:
+                if c not in self.finished:
+                    del self.sigs[c]
+        k, keys = self.chain.oracles()
+        if len(d) >= k and core not in self.finished:
+            pc = build.parse_core(core)
+            use = sorted(p for p in d if p < len(keys))[:k]
+            if len(use) < k:
+                return
+            sn = codec.Snapshot(pc[3], pc[4], pc[6], pc[7], sum(1 << p for p in use), [d[p] for p in use],
+                                pc[5], pc[0], pc[1], pc[2])
+            if sn.core != core:
+                return
+            fin = Fin(sn, core)
+            self.finished[core] = fin
+            self.log("finished", export_time=sn.export_time, core_sha3=build.sha3(core).hex(),
+                     signers=sn.signers, confirms=len(sn.confirms), entries=len(sn.entries))
+            self._hand_in(fin, first=True)
+
+    def _on_snapshot(self, msg):
+        raw = bytes.fromhex(msg["hex"])
+        r = _Reader(raw)
+        sn = _frame_snapshot(r)
+        if r.pos != r.end:
+            return
+        k, keys = self.chain.oracles()
+        if sn.signers >> len(keys) or bin(sn.signers).count("1") < k:
+            return
+        for pos, sig in zip(sn.signer_positions(), sn.sigs):
+            if not crypto.verify(keys[pos], self.params.CHAIN_ID + sn.core, self.params.CTX_SNAP, sig):
+                return
+        if sn.core in self.finished:
+            return
+        fin = Fin(sn, sn.core)
+        fin.sent_tip = self.tip
+        fin.peers_sent = True
+        self.finished[sn.core] = fin
+        self.log("finished", export_time=sn.export_time, core_sha3=build.sha3(sn.core).hex(),
+                 signers=sn.signers, confirms=len(sn.confirms), entries=len(sn.entries), received=True)
+
+    def _hand_in(self, fin, first=False):
+        if not self._passes(fin.snap):
+            return
+        hx = fin.snap.encode().hex()
+        self.sender.post(self.node + "/snapshot", {"hex": hx})
+        fin.sent_tip = self.tip
+        if not fin.peers_sent:
+            fin.peers_sent = True
+            self.send_all("/oracle/snapshot", {"hex": hx})
+        self.log("handed_in", export_time=fin.export_time, core_sha3=build.sha3(fin.core).hex())
+
+    def _handin_finished(self):
+        for fin in list(self.finished.values()):
+            if fin.export_time <= self.chain.tip_state().sci.last_export:
+                continue
+            if fin.sent_tip is None or self.tip >= fin.sent_tip + 3:
+                self._hand_in(fin)
+
+    # ------------------------------------------------------------ status
+    def status(self):
+        with self.lk:
+            st = self.chain.tip_state()
+            tt = self._turn(self.clock.now())
+            F = self.files.get(self.newest)
+            return {"position": self.pos, "tip": self.tip, "newest_export": self.newest,
+                    "ready": bool(F is not None and self.clock.now() >= F.ready_at),
+                    "held": {"requests": len(self.store.req), "keeps": len(self.store.keep)},
+                    "set_aside": self.store.aside_count(),
+                    "last_export": st.sci.last_export,
+                    "finished": [{"export_time": f.export_time, "core_sha3": build.sha3(f.core).hex(),
+                                  "signers": bin(f.snap.signers).count("1")} for f in self.finished.values()]}
+
+    def start(self):
+        self.store.load()
+        # first sight of the chain, then the position check
+        while net.get_json(self.node + "/tip?view=" + self.view) is None:
+            time.sleep(0.2)
+        self.chain.sync(self.lk)
+        mp = self.my_position()
+        if mp != self.pos:
+            self.log("error", where="start", what="the key at position %s is not mine (mine is %s)" % (self.pos, mp))
+            raise SystemExit("the oracle key is not at position %s of the oracle list (found %s)" % (self.pos, mp))
+        threading.Thread(target=self.store.worker, daemon=True).start()
+        for fn in (self.chain_loop, self.fetch_loop, self.tick_loop):
+            threading.Thread(target=fn, daemon=True).start()

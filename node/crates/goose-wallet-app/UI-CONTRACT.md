@@ -1,0 +1,285 @@
+# The wallet app's UI contract
+
+The line between the screens and the wallet. Everything the screens can do is in this file, and the
+screens can do nothing else: they have no network, no files and no keys. A new set of screens (a
+fork's own look) replaces the `ui/` folder and keeps this contract.
+
+## The page
+
+- The screens are plain files in `ui/` (`index.html` first), built into the binary and served to the
+  system webview as `goose://app/<path>`. No framework, no build step, no fonts or scripts from the
+  internet: the content security policy allows only `goose://app` (`default-src goose:; img-src goose:
+  data:; style-src goose: 'unsafe-inline'`). Fonts ship in `ui/` or the page uses system fonts.
+- One global, `window.goose`, set up before the page's scripts run:
+  - `goose.call(name, args = {}) -> Promise<answer>`: one command (below). The promise resolves to
+    the answer object when `ok` is true and rejects with an `Error` whose `message` is the answer's
+    `error` text (plain words, fit to show a person) and whose `code` is a short word when there is one.
+  - `goose.on(event, fn)`: the events below. The app also works if a screen never listens; polling
+    the commands is enough.
+- The page is one window, about 1100 x 720 at first, at least 380 wide (phone width must still work).
+- For work without the app: `ui/dev/mock.js` gives `window.goose` with made-up answers in the same
+  shapes, so the screens open in any browser (`ui/dev/index.html`). The app never loads `ui/dev/`.
+
+## Numbers
+
+Amounts are strings. `*_base` is in base units (1 GOOSE = 100,000,000), decimal digits only;
+`*_goose` is the same amount as text in GOOSE ("12.5", no grouping, no trailing zeros). When a command
+takes an amount, it takes GOOSE text ("1.5"). Times are whole seconds since 1970. Heights are numbers.
+
+## Commands
+
+Every answer has `ok`. Errors: `{ok: false, error: "words", code}`. `code` is "locked" (the wallet must
+be unlocked first), "no_wallet" (there is none yet), or null.
+
+### The app
+
+| name | args | answer |
+|---|---|---|
+| `app.info` | | `edition` ("mini": light mode, no node; "full": the wallet's own node. One app: it changes when `own_node` is switched, so read it again after a switch), `version`, `net` ("goosecoin-3" by default; "goosecoin-3-test" in a build without the launch pin), `wallet` ("none", "locked" or "open"), `protected` (bool, the key file has a password), `passphrase` (bool), `address` (or null when there is no wallet), `links` (`{kessler_team, source, explorer}`: the only links `app.open_link` opens) |
+| `app.open_link` | `url` | opens one of `app.info`'s `links` in the person's own browser |
+| `app.touch` | | the person is using the wallet now (the screens send it on their clicks and keys, at most twice a minute, while `idle_lock` is on). Nothing else |
+
+### The wallet
+
+| name | args | answer |
+|---|---|---|
+| `wallet.create` | `password` (string or null), `passphrase` (string or null) | `address`, `words` (one string: 24 words with spaces between, shown once; the screen must make the person write them down), `warnings` (list of plain sentences to show) |
+| `wallet.restore` | `words` (one string, the words with spaces between), `password` (or null), `passphrase` (or null) | `address`, `warnings` |
+| `wallet.unlock` | `password` (null for a file without one) | `address` |
+| `wallet.lock` | | |
+| `wallet.words` | `password` (needed when the file has one) | `words`, `passphrase` (bool), `warnings` |
+| `wallet.backup` | | `path` (where the copy went). Needs an open wallet with a password, and the key file must be the open wallet's. A copy of the sealed key file, byte for byte, in the person's Documents folder (else their home folder), named `goose3-key-copy-<8 letters of the address>.key` (then `-2`, `-3`, ...): never over another file. A wallet without a password is refused (the copy would hold the key in plain sight) |
+| `wallet.import` | `text` (the copy's text, at most 64 KiB), `password` (the copy's password) | `address`, `warnings`. Only when this PC has no wallet. The copy must have a password, open with it and be for this wallet's network (a copy without a password is refused: the 24 words bring that wallet back). The key is then sealed afresh with the same password as this PC's key file (nothing else of the copy is kept) and the wallet opens |
+| `wallet.recover` | `words` (one string), `password` (the new one, or null), `passphrase` (needed exactly when the wallet has one) | `address`, `warnings`. For a forgotten password: the words must give the address of this PC's key file, which is then sealed again with the new password, and the wallet opens. Words (or a passphrase) for any other wallet change nothing and say so |
+| `wallet.password` | `password` (the current one; needed when the file has one), `new_password` (string) | `protected` (true). Needs an open wallet. The key file is sealed again with the new password; a wallet made without one gets one here. The key file is only ever written over by these two commands, and only with the same key |
+| `wallet.balance` | | `balance_base`, `balance_goose`, `held_goose` (what the science vault still holds: each tranche less what its drip has paid by this height), `dripping_goose` (vesting), `nonce`, `height`, `source` ("your node" or "reported by the pool": light mode says so next to every balance) |
+| `wallet.check_address` | `to` | `ok` true with `address`, or an error saying what is wrong (a typo is caught). Only goose1 addresses: the hex form has no checksum, so it is refused. `own` is true for the open wallet's own address (the chain refuses a send to yourself: the screen says so and goes no further). `reserved` is "burn" or "pool" for those two addresses (the chain takes sends to them) with `reserved_warning` in words; the screen shows the words and asks the person to confirm |
+| `contacts.list` | | `contacts`: the address book, a list of `{name, address}` (address in the goose1 form), in the order saved. Kept in `contacts.json` in the wallet's data folder, beside `settings.json`; nothing secret is in it. Needs no unlocked wallet. The names and addresses are plain text: the file shows who the person pays and the wallet password does not cover it. A file that holds the same address twice keeps the first. |
+| `contacts.save` | `name`, `address`, `was` (optional: the address of the entry to change; without it a new entry is added) | `contacts` (the whole list). The name is trimmed, runs of spaces become one, 1 to 40 characters, no control characters. The address is checked as `wallet.check_address` checks it (goose1 spelling and typo check) and written in its goose1 form. Two entries never share an address; up to 500 entries. The burn address and the goose pool's account may be saved (the book never blocks an address). An error says what is wrong and changes nothing. |
+| `contacts.delete` | `address` | `contacts`. Only the saved name goes. |
+| `wallet.quote` | `to`, `amount`, `fee` (optional, GOOSE) | `amount_goose`, `fee_goose`, `total_goose`, `enough` (bool), `why` (words when not enough; never a bare E_ code the wallet knows), `fee_high` (bool: the fee is over 100 times the smallest; the screen asks the person to confirm it), `reserved`, `reserved_warning` (as in `wallet.check_address`). A quote (and so a send) to the wallet's own address is an error in words |
+| `wallet.send` | `to`, `amount`, `fee` (optional), `fee_high_ok` (true once the person confirmed a high fee), `reserved_ok` (true once the person confirmed a send to the burn or pool address) | `id`, `status` ("on its way"), `warnings` (a list of sentences the done screen shows as they are, such as "The node did not answer. The send is saved and offered again every minute; do not send it again."; empty when all went well), plus what `wallet.quote` gives. At most 16 sends are on their way at once (a node keeps no more per sender); the 17th is refused with words to wait |
+| `wallet.activity` | | `items`: list of `{kind ("sent", "received", "mined", "pool", "vault"), amount_goose, other (address or null), id (or null), height (or null), time, status ("on its way", "in block N", "refused (CODE)")}`, newest first. A send on its way is offered to the node again every minute (a node that restarted, or a reorganisation, takes it back). "in block N" is the block the node says holds the send's own id (it is asked by id, `GET /api/tx`, or in the wallet's own node directly, so how long the wallet was away does not matter; a pool that has no such call is looked through for the last blocks only). A send is `refused (CODE)` only when the node says so: it refuses the send itself, or, for a number the account has used, says the number is used while it finds the send in no block and not waiting. Not finding a send never marks it refused: it stays "on its way". A send in a block that leaves the best chain is "on its way" again. Its signed bytes are kept until its block is 2,880 blocks down (the most a node reorganises); a node that has not reached the block never moves it back. A send refused over its number (nonce_used_elsewhere or E_TX_NONCE) is looked for again at each block for 120 blocks and corrected if it is in a block. The app keeps the sends it made; the rest comes from the node. "pool" and "vault" are what the goose pool payouts and the science vault dripped into the balance since the last look (worked out from the account's tranches); what else came in is "received". A send to this wallet is its own "received" line with `other` (the sender), `id` and its block, read from the blocks since the last look (at most 40; after a longer gap, or for what came in while the wallet was closed, there is no such line). The newest 200 sends and receipts with an id are kept, and 200 other lines. |
+
+`create` and `restore` need `wallet` "none"; the other wallet commands need "open" (`unlock` needs
+"locked"). A password or passphrase that is empty is refused with a plain error: the screen sends null
+for "none".
+
+### Bug reports (issue #107)
+
+| name | args | answer |
+|---|---|---|
+| `report.send` | `text` (5 to 1,000 characters, counted as characters and after trimming; a tab becomes a space and a soft hyphen is dropped; no other control or invisible characters, which the desk refuses), `doing` (optional: what the person was doing, up to 500 characters, the same rules), `contact` (optional: a Discord name for a reply, up to 40 of letters, digits, space and `. _ + -`), `tab` (optional: the tab the report names: the tab whose bug button opened it, or the tab the person was on before Settings when it opens from the Settings card), `log` (optional bool, default true: add the tail of the wallet's log), `preview` (optional bool: send nothing) | `id` (four capital hex digits the done screen shows, so the person can name the report on Discord; null when an older pool took the plain report); with `preview` true, `preview` (the report as plain text, exactly the parts the pool would get, without the id). Sends one report to this wallet's own goose pool (`POST /pool/report`, no `Origin`). The pool gets `text`, `app` (the wallet's version), `os` ("Windows", "Linux" or "macOS") and `more` (issue #198): `doing` and `contact` when given, `edition`, `tab`, `uptime` (seconds since the wallet started), `mining` (e.g. "mining pool 3 threads" or "off"), `science` (e.g. "on task running bundled" or "paused installed"), `chain` (the network, the last height the wallet saw, and with its own node whether it is synced and its peers; no call to the node), `cpu` (the PC's thread count), `id` and `log` (the newest lines of the wallet's in-memory log, each time as a UTC clock, up to 2,000 characters, scrubbed on this PC of goose addresses, long hex, key-like blobs, e-mails, IPs, links, paths and `password=`-like pairs; the pool scrubs it again). Never the address, keys, balance or other settings. A pool from before `more` refuses it (400): the wallet then sends the plain report. Needs no wallet and no unlock. Errors in words: no goose pool ("Reports go through your goose pool."), desk closed (503), busy (any 429: "The report desk is busy. Try again later."), a pool without a desk (404), a refused text (400 `bad_request`: "The text has characters the desk does not take."), a bad Discord name or a long `doing`, no answer. The screens say: do not paste keys, passwords or secret words; they never cut a long text, Send waits |
+
+### Signed messages (proof that this wallet holds its address; node/docs/SIGNED-MESSAGES.md)
+
+| name | args | answer |
+|---|---|---|
+| `message.sign` | `text` (one line of plain text, 1 to 1024 bytes: no line breaks, tabs or blanks at the ends) | `address`, `message`, `proof` (the signed message as text, about 5 KB, to copy: pasted into Discord it becomes a file, which is fine). Needs an open wallet. Nothing is sent anywhere and nothing costs GOOSE. A signed message can never move GOOSE |
+| `message.verify` | `proof` (the text someone pasted) | `address` (who signed), `message` (exactly what they signed), `mine` (bool: this wallet signed it). Needs no wallet and no network; a bad proof is an error with words |
+
+### Mining
+
+| name | args | answer |
+|---|---|---|
+| `mining.status` | | `on` (bool), `threads`, `max_threads` (the PC's threads minus one), `hashrate` (hashes a second, number), `mode` ("pool" or "alone"; light mode is always "pool"), `pool` (name or null), `shares` (accepted this session), `blocks` (blocks this wallet found, alone), `state` ("mining", "stopped", "waiting for the chain", "pool not answering") |
+| `mining.set` | `on` (bool), `threads` (optional) | what `mining.status` gives. `mode` is not a setting: with its own node the wallet mines for the goose pool when it has a pool address, alone otherwise |
+
+### The chain
+
+| name | args | answer |
+|---|---|---|
+| `chain.status` | | `height`, `synced` (bool), `peers` (own node: count; light mode: null), `source` ("your node" or the pool's address), `block_seconds` (30), `tip_time` (the tip block's time, or null) |
+| `chain.blocks` | `count` (1 to 20, default 10), `before` (a height: list the blocks under it; default the tip) | `blocks`: newest first, each `{id, height, time, miner (address; null for the first block, which the rules make), tx_count}`; `next_before` (the height to pass as `before` for the next page, or null at the start of the chain). Reads the node (its own, or the pool's in light mode); needs no wallet |
+| `chain.block` | `height` or `id` (64 hex digits) | the block `{id, height, time, miner, tx_count, prev, confirmations, size_bytes, txs}`; each of `txs` is `{id, kind ("send" or "admin"), from, to, amount_goose, fee_goose, height, block}` (`from` and `to` are null for "admin"). Error "No such block on the chain." |
+| `chain.tx` | `id` (64 hex digits) | `{id, status}` with `status` "mined" (then also the send's fields as in `chain.block`, `time` and `confirmations`), "waiting" (the node has it, no block yet) or "unknown" |
+
+### The goose pool (its own numbers, read only)
+
+Each is one call to its own page of the goose pool (`pool_url`: `/pool/stats`, `/pool/team`, `/pool/science`), in light
+mode and with the wallet's own node; a wallet without a pool answers an error in words. Only numbers reach the screens,
+and from `pool.science` also a bounded GPU model text. Days are UTC days; "week" is the last 7 with today.
+
+| name | args | answer |
+|---|---|---|
+| `pool.stats` | | the pool's `GET /pool/stats`: `time`, `hashrate` (hashes a second), `miners` (addresses with shares in the pay window), `sessions`, `miners_all_time`, `window_shares`, `blocks_found`, `shares` and `blocks` as `{day, week, all}`, and `list`: up to 200 miners (this wallet's own line is always among them when the pool lists it), each `{address (goose1...), you (bool: this wallet), shares, blocks (both {day, week, all}), uptime ({day, week}, each 0 to 1), last_share (time, 0 for none), hashrate (hashes a second, the pool's estimate over the last 10 minutes; null when an older pool does not send it), cut (the part of `miners_part`, 0 to 1, this miner would get if a block were found now, an estimate; null when not sent)}`. Numbers only, each null (or an empty list) when an older pool does not send it: `reward` and `miners_part` (base units of the next block, and of it what all miners together get), `hours` (up to 25 rows, newest last, each `{t (the hour's start, seconds), seconds (3600, less for the current hour), work (hashes), blocks, expected (blocks expected)}`), `luck_24h` (`{blocks, expected}`), `recent_blocks` (up to 10, newest first, each `{height, time, address (goose1...), you, effort (1 is the expected work, under 1 is lucky; null when not sent), reward}`), `paid_today` (`{blocks, miners}`: base units paid to miners from this UTC day's pool blocks) and `vault` (`{height, time, set_aside}`: what the pool's last payout day set aside for the science vault, in base units, 0 for nothing; null for an older pool or before a payout day was seen) |
+| `pool.team` | | the pool's `GET /pool/team`, where Kessler@Home team 79 stands: `ready` (false while the pool has not read the numbers, or has no such call; then nothing else), `team` (79), `rank` (by total credit, 1 is the most), `rank_recent` (by recent average credit), `teams` (how many there are), `credit`, `recent_credit`, `gap_ahead` (credit the team one place up has more, or null), `created` (when the team was made, or null), `updated` (when the pool read them), `first` (the pool's first daily sample, or null) and `history` (its newest daily samples, 60 at most, oldest first), each `{day (UTC day number), rank, teams, credit}`. The pool reads the project's public statistics itself, about once an hour: the wallet never asks the statistics site for this |
+| `pool.science` | | the pool's `GET /pool/science`, the GPUs on team 79 and how fast each works: `ready` (false while the pool has not read the numbers, or has no such call (404, which also adds `missing`: true); then nothing else), `team` (79), `time`, `updated` (when the pool read them), `count` (how many GPUs the pool counts: it can be more than `workers` holds) and `workers` (100 at most, fastest first, no ids or names), each `{gpu (model text of 64 characters at most, only letters, digits and space . _ ( ) + - /; a name with any other character reads null, whole), credit (all-time credit), credit_hour (credit an hour, the recent average, one decimal), last_seen (UNIX time of the day's start, or null; the pool's 0, "no time", reads null)}`. Numbers and the bounded model text only. This PC's own GPU is not marked: the pool sends no ids. The wallet never asks the statistics site |
+
+### Settings (mining intensity, the proxy, mining at start, the idle lock, and the wallet's own node)
+
+| name | args | answer |
+|---|---|---|
+| `settings.get` | | `threads`, `max_threads`, `proxy` (string, "" for none), `pool_url` (the goose pool's address; "" means mining solo. The light mode's pool must be https, or this computer), `start_mining` (bool), `mining_toasts` (bool, default false: a toast for each mining, goose pool or science vault payout), `idle_lock` (bool, default false), `idle_lock_minutes` (read only, 15), `keep_in_tray` (bool, default true: closing the window leaves the wallet running in the system tray; false: closing quits), `own_node` (bool, default false) |
+| `settings.set` | any of `threads`, `proxy`, `start_mining` (off for a new wallet, until the person turns it on), `mining_toasts` (bool), `idle_lock` (bool: with it on, 15 minutes without use lock the wallet as `wallet.lock` does, so mining stops, and send the `locked` event; the time counts from the switch and from `app.touch`; a send never asks for the password again while the wallet is open. A wallet with no password has nothing to lock: it is never locked this way, and the screens show the switch there only while it is on, so it can be turned off. Science is never touched), `keep_in_tray` (bool: with it on, closing the window (X, Alt+F4) hides it and leaves the wallet's icon in the tray, mining, science and the node carrying on as they were; the icon's menu has Open and Quit, and a left or double click on it shows the window. With it off, or where no tray can be shown (no tray host on the desktop, the appindicator library missing), closing quits as before: the wallet never hides itself with no way back. Closing never changes the science switch), `own_node`, `pool_url` (own node only; light mode is refused in words. Https, or this computer, as `https://host[:port]` only: a path or user name is refused; "" mines solo; running mining moves over at once. A refused or failed change leaves the address as it was. Turning `own_node` off while solo is refused in words) | what `settings.get` gives. A proxy is `socks5://host:port` or `http://host:port`. `own_node` switches the running wallet between light mode and its own node (a few seconds; the wallet stays open; mining moves over); it can fail with words, and then nothing changed. The own node's first peer is the goose pool's node unless the app was given peers. |
+
+### Science (Kessler@Home, team 79)
+
+GPU science must always be easy to stop: an obvious on/off and a pause, which the wallet's own
+self-check always respects (it never starts science again behind the person's back), and quitting
+the wallet stops the science client it started. On a laptop the default is careful: science pauses
+on battery and above a GPU temperature. **Science starts off**: a new wallet reads `gpu` "off" until
+the person turns it on.
+
+The wallet never reads a BOINC password file. It talks to its own bundled client directly on that
+client's control port (127.0.0.1:31428), with a password it makes fresh for every start of the client and
+writes into the client's own folder before starting it; it drives a BOINC already on the PC only through
+BOINC's own command-line tool (`boinccmd`, which finds that BOINC's password itself). Which BOINC (`client`):
+
+- **"bundled"**: the BOINC client the wallet runs as its own. Windows: it comes with the wallet (`boinc.exe`
+  and `boinccmd.exe` sit in the `boinc` folder beside the wallet, and the wallet checks them against their
+  known hashes before it runs them). Linux: the distribution's own client (`/usr/bin/boinc`, else
+  `/usr/bin/boinc_client`), run only if it is a regular file owned by root that
+  nobody else can write, started through `setpriv --pdeathsig KILL` so that it ends when the wallet does,
+  even if the wallet is killed (without a `setpriv` that has `--pdeathsig`, util-linux 2.33 or newer, there is no
+  own client: "installed" below; a client or `setpriv` that is there but not trusted stays "bundled" and is refused
+  with words, never replaced by the installed BOINC). Its science apps end with it when the wallet closes or science is switched off;
+  after a `kill -9` of the wallet itself they stop when BOINC's heartbeat finds the client gone (about 30 seconds). It has its own
+  data folder (Linux: `$XDG_DATA_HOME/GOOSECOIN-3/science`, else `~/.local/share/GOOSECOIN-3/science`) and
+  its own port, and never touches a BOINC the person installed (nor the BOINC service, nor `/var/lib/boinc`). The wallet starts it only while science is on (or paused) or while the person signs
+  in or out, with its GPU following the rule below, and stops it when
+  science is turned off and when the wallet quits. A client that does not answer the wallet is ended
+  (at once when science is off or the wallet quits, after a minute otherwise), `boinc` then says why in
+  words, and the wallet does not start it again by itself for five minutes (turning science on tries
+  again at once). Another BOINC on the PC, or one left over with its own password, cannot get in the way.
+  Science runs on the GPU only: BOINC may use one CPU core (to feed the GPU), and any task that would compute
+  on the CPU is ended. At each start of the client the wallet first sets the CPU mode, and the GPU mode unless
+  science may run, to "never" (a crash may have left "auto" saved), ends the CPU tasks, and only then sets the
+  CPU mode to "auto"; a CPU task that arrives later is ended at the next look. The CPU mode is not "never"
+  while science runs, because in BOINC that holds the GPU's tasks too. Each task ended counts at Kessler as a
+  failed one: when Kessler keeps sending them (3 or more), or one cannot be ended, `note` says so.
+- **"installed"**: a BOINC already on this PC (Linux where the distribution's BOINC client or `setpriv` is
+  missing, or a build of the wallet without the bundle). The wallet drives it as above and never installs, starts, signs in or stops it.
+- **"none"**: no BOINC was found. `boinc` says so in plain words.
+
+A stop is "never" in BOINC and stays until the person turns science on or resumes it in the wallet: off,
+a pause (when its time runs out the switch reads "off"; it does not start again by itself), and quitting
+the wallet (the next start reads "off"). Quitting stops BOINC's GPU work whatever the switch said,
+also for a person who never used science in the wallet: BOINC's GPU mode is one for every project. Only that turn-on or resume sends "auto". The holds for battery
+and heat last 90 seconds in BOINC and are renewed while they apply, so BOINC lets go of them by itself
+and the wallet never sends "auto" for them; a stop made in BOINC Manager is therefore left alone. BOINC
+keeps a lasting GPU mode and a temporary one: a stop (off, pause, quit) is sent whenever the lasting mode
+is not "never", even while a hold is in force, and a hold is not sent over a stop of the person's own
+that lasts longer (a lasting one, or BOINC Manager's "Snooze GPU"). The wallet looks at BOINC every
+10 seconds on a thread of its own, so a slow network never lets a hold run out.
+
+**The Kessler@Home account (bundled client only).** The person signs in to their own Kessler@Home account
+with its email and password, typed in the wallet. The wallet works out the login hash itself (what BOINC
+sends), asks kesslerathome.org for the account key (through the proxy setting), hands the key to its own
+BOINC client, and joins team 79. The password is used once and dropped: it is never saved, never logged,
+never put in a command line and never sent anywhere but, as BOINC's own hash, to kesslerathome.org. The
+account key lives only in the bundled client's own data folder, as in any BOINC. Signing in does not
+turn science on. The wallet never makes or changes a Kessler account. A person who has the account key (from their
+Kessler@Home account page, like `570_` and 32 hex digits) can paste it instead (`science.sign_in_key`, in the same sign-in
+sheet, so on the Science tab's setup and in Settings alike); it is checked by format, used once and kept nowhere, as with the
+key read from a BOINC account file.
+
+| name | args | answer |
+|---|---|---|
+| `science.status` | | `gpu` ("on", "off" or "paused"), `paused_until` (time or null), `pause_on_battery` (bool), `temp_limit_c` (number), `gpu_pct` (number, 30 to 100: how much of the time the GPU task runs; 100 is all of it), `gpu_pct_live` (bool: the dial changes something now; false where it is only kept: not Windows, the person's own installed BOINC, or a freeze that did not work), `on_battery` (bool or null when unknown), `temp_c` (the GPU's temperature, or null when it cannot be read; then the temperature limit cannot hold science back, and a heat pause already under way lasts until a reading shows the card cooled), `boinc` ("connected", or plain words on why BOINC cannot be reached, e.g. "BOINC is not running"), `stop_unsure` (bool: science is off, paused or held but the BOINC installed on this PC runs and has not taken the wallet's stop, so its GPU may still be working; an off or a pause whose lasting stop BOINC already took does not count, a battery or heat hold does; `note` then says so and points to BOINC Manager, and the screens show it instead of "it stays off"; a battery or heat hold, `gpu` "paused" with no `paused_until`, shows its `note` too, as it goes on by itself), `running` (bool: a science task runs on the GPU now), `progress` (a number from 0 to 1: how far that task is, or null when none runs or BOINC does not say), `link` ("none", "waiting for the code", "linked" or "move waiting"), `linked` (bool: the chain shows a Kessler user paying this wallet), `user` (the Kessler user ID as a string: the one the chain shows, or the one being linked; null for none), `code` (the text to put into the Kessler user name, brackets included, e.g. "[goose:tqcqociekjbhlbvd]"; null while the wallet is locked or missing), `link_note` (words for the link card: what to do next, or what happened), `allow_move_to` (the other wallet a move is allowed to, goose1..., or null), `team` (79), `note` (words for the screen: why GPU science is paused or cannot run, or, while it is on, what the CPU guard has to say (a CPU task that cannot be ended; Kessler keeps sending CPU tasks: turn off "Use CPU" in the Kessler preferences), or, when no task runs, how many Kessler tasks are here and why BOINC holds them, e.g. "26 Kessler tasks are here, but BOINC holds them: the PC is in use."; else the same as `link_note`), `client` ("bundled", "installed" or "none"), `account` ("none", "working", "signed in" or "failed": the Kessler@Home account on the bundled client; always "none" for the other clients), `account_name` (the Kessler user name, or null), `team_state` ("joined" for team 79, "not joined", or "unknown" while it cannot be read), `setup_note` (words: what sign-in or sign-out is doing now, or why it failed; "" when there is nothing to say) |
+| `science.allow_move` | `to` (the person's other wallet, goose1...; null clears it) | what `science.status` gives. When the person moves their Kessler account to their other wallet on purpose, this wallet then does not cancel that move. The note under "waiting for the code" names it as "Science, Allow a move" |
+| `science.sign_in` | `email`, `password` (the Kessler@Home account's, typed by the person; both non-empty) | what `science.status` gives, with `account` "working": the sign-in runs in the background (a few seconds to a minute: it starts the bundled client, asks Kessler, hands over the key, joins team 79). Read `science.status` every couple of seconds until `account` is "signed in" or "failed" (`setup_note` says why). Errors at once (`ok` false): not the bundled client, an empty field, a sign-in already running. A wrong password or an unknown email ends as "failed" with words. Linking by itself: when this wallet is not linked and asks for no Kessler user, the sign-in also reads the account's user ID and name, puts `code` in the name (through the Kessler site's own edit form) and starts the link, as `science.link` would; a wallet already signed in does the same once a run (again every 30 minutes while it does not work). The code stays in the name: it tells the person's other wallets that the account is taken. `link_note` says what it did, or why it could not (then typing the user ID in the link card still works); a name with another wallet's code is never changed, and a linked wallet is never switched |
+| `science.join_team` | | what `science.status` gives. Tries team 79 again for a signed-in account that is not on it (`team_state` "not joined"). The wallet also tries by itself right after sign-in |
+| `science.sign_in_key` | `key` (the Kessler@Home account key the person pasted, e.g. `570_` and 32 hex digits, or 32 hex digits; whitespace around it is dropped) | what `science.status` gives, with `account` "working": the same job as `science.sign_in` after the key is known (starts the bundled client, hands over the key, joins team 79, links the wallet as `science.sign_in` does). Errors at once (`ok` false): not the bundled client, an empty key, a key in the wrong format, a sign-in already running. The key is checked by format only, goes straight into the job and is kept nowhere: not in a file, an answer, an error, a log or a command line. A key Kessler does not accept ends as `account` "failed" with words. |
+| `science.use_installed_account` | | what `science.status` gives, with the account job running (`account` "working"), like `science.sign_in` but with no typing: the person has said yes to "use the Kessler account from your BOINC?" (offered once, only while `science.status` says `installed_account` true: the wallet has its own client, is not signed in, and a BOINC installed on this PC has a Kessler@Home account file this wallet may open; that file is not read until the yes). The wallet reads the account key from the account file of the BOINC installed on this PC for this one job and keeps no copy; it hands the key to the wallet's own client, joins team 79 and links the wallet to the account as a sign-in does. A missing or unreadable file, or one the wallet does not understand, ends as `account` "failed" with words in `setup_note`, and the person signs in as before. Their BOINC's file is only read, never changed. Refused at once when the wallet has no client of its own or a sign-in or sign-out is running. |
+| `science.sign_out` | | what `science.status` gives. Detaches this PC from Kessler@Home and removes the account key from the bundled client's folder; science is turned off, also when the sign-out cannot start (refused in words: one is running). It answers at once with `account` "working": how it ended is `account` and `setup_note` of `science.status` once that is no longer "working". The Kessler account itself is untouched |
+| `science.set` | any of `gpu` ("on" or "off"), `pause_hours` (1 to 24; 0 ends a pause), `pause_on_battery` (bool), `temp_limit_c` (60 to 95), `gpu_pct` (30 to 100; never turns science on or ends a pause) | what `science.status` gives |
+
+### Updates (the public release log, node/docs/RELEASES.md)
+
+The wallet installs only releases that are in the public release log, and by itself only 20 minutes after it
+first saw one there (it looks every 10 minutes, so a new release is installed within the hour). The person
+can install sooner with "Update now"; every check still applies. Once a new version is installed (`state`
+"installed"), the wallet restarts into it by itself when it is idle: no send on its way or being made, and
+not a password wallet that is open (the restart would lock it; that one restarts when it is locked or
+closed). Mining and science carry on as they were: science resumes only if the person's switch was on
+and not paused, never science that was off (`restart.json` in the data folder, read once by the next
+start). A build from source does not update itself (`state` "off") and makes no update request.
+
+| name | args | answer |
+|---|---|---|
+| `update.check` | | `version` (running), `state` ("off", "not checked yet", "checking", "up to date", "waiting", "installing", "installed", "offline", "failed", "refused"), `latest` (the newer version, or null), `ready_at` (time it installs by itself, while "waiting"; or null), `note` (plain words to show), `checked_at` (time or null), `withdrawn` (bool: the running version was withdrawn in the log; the screen asks the person to update), `update_now` (bool: show the "Update now" button; false while the release key moved less than a week ago). Starts a look at the log (at most once a minute) and answers with what is known now; the `update` event brings the result |
+| `update.now` | | what `update.check` gives, with `state` "installing". Only while a newer version is known (`latest`); an error in words otherwise |
+
+"refused" means a check failed (the log was rewritten, a signature or a download did not match): the
+screen shows `note` plainly and offers nothing to click.
+
+### Quitting
+
+| name | args | answer |
+|---|---|---|
+| `app.quit` | | stops mining, the science client the wallet started (and every program it started), and the wallet's node, saves the settings, removes the tray icon if there is one, then closes the window and ends the program. The tray icon's Quit does the same |
+
+Closing the window is not quitting: with `keep_in_tray` on (the default) and a tray to show, the X or Alt+F4 hides the
+window and the wallet runs on. The tray icon (the wallet's goose) is there while the window is hidden: a left or double
+click shows the window, a right click gives a small menu, Open and Quit. Starting the wallet again on the same data
+folder shows the running wallet's window instead of starting a second wallet: the running one holds `wallet.lock` in the
+data folder, and the second start leaves a note, `show.request`, which the running wallet sees within half a second. The
+wallet has no network listener for any of this.
+
+## Events (`goose.on`)
+
+| event | data |
+|---|---|
+| `balance` | what `wallet.balance` gives, when it changes |
+| `block` | `{height, time}` for every new tip (`time` is the block's) |
+| `mining` | what `mining.status` gives, every few seconds while mining |
+| `landed` | `{id, height}` when a send of this wallet is in a block (the screen pings) |
+| `science_move` | `{user}` once when the chain shows someone asking to move this wallet's Kessler account to another wallet: the wallet cancels it by itself every 5 minutes; the screen tells the person to change their Kessler password |
+| `refused` | `{id, code}` when a send on its way is now refused by the chain (it will not land; its GOOSE stays) |
+| `update` | what `update.check` gives, when it changes |
+| `locked` | `{why: "idle"}` when the idle lock locked the wallet: the screens go back to the unlock screen and show a toast, "Locked after 15 minutes without use." (the time is `idle_lock_minutes`) |
+| `tray` | `{first: true}` once, the first time the window is closed to the tray (never again, also after a restart: `tray_hint_seen` in settings.json): the screens show a toast saying the wallet is still running and how to quit it. The window stays on screen for 5 seconds so that it can be read, then goes to the tray |
+
+## Rules for the screens
+
+- Every tab has the goose on it. Words: "mining" (never "pecking"), "science vault", "goose pool" (the GPU science side; CPU mining is "RandomX").
+- Every tab has the same bar at the bottom: a Mining switch and a Science switch (`mining.set`, `science.set`), each
+  showing its slider while it is on (CPU threads; GPU work, `gpu_pct`). Nothing is sent before the first status answer.
+  Science turns on only from the person's click on its switch; a paused switch stays on and only "Resume" ends the pause.
+- The Wallet tab fits its first window (1100 x 720) with no scrolling: the balance with Send, Receive and Copy address,
+  a status card that only shows (it has no mining button: the bar has the switch), four tiles (unlocking, science vault,
+  earned today, miner) and activity, one line a row, which scrolls inside its card. "Earned today" is summed in the page
+  from `wallet.activity` (mined, pool and vault lines since local midnight). A phone scrolls the page as one.
+- The address book is a sheet. Settings, Advanced, "Your address" has an "Address book" button: the list (name and short
+  address, Edit and Delete with a one-line "Delete NAME?" check), "Add an address" and a form with Name and Address
+  (`contacts.save`; the wallet's words show under the form). The Send sheet has "Pick from the address book" under the
+  To field: there a click on a row fills To and goes back to Send (the typed amount stays). When To holds a saved
+  address, the hint says "That is NAME." and the review step shows the name beside "To". Sending never needs the book.
+- Receive (a sheet) shows a QR code of the plain address above the address text. `ui/qr.js` draws it from the vendored
+  `ui/vendor/qrcode.js` (qrcode-generator, MIT; its version, checksum and license are in `ui/vendor/`): byte mode, error
+  correction M, no network. It holds only the address, no amount and no link format.
+- "See all" on the Wallet tab opens a sheet with every activity line and a filter row: All, Received (a line that came in
+  while the wallet was closed counts as received), Sent, Mined, Pool, Vault. One pick at a time; the sheet opens on All.
+  Payouts of one block (mined, pool, vault, and a receipt with no sender) show as one "Block payouts" line with the total; it opens to its parts. A send, or a receipt with a sender, is always its own line (and opens the Explorer). The filter only chooses which `wallet.activity` lines show; the "Not spendable yet" lines under it stay.
+- Science and Mine share one layout of three top panels: the scene card (the picture, Full view, "What am I looking
+  at?", and a "Right now on this PC's ..." caption under it), the numbers card (one big number, four tiles, and the
+  effort slider as its last row: CPU threads on Mine, GPU effort on Science), and a controls band of four cells whose
+  first cell is the big on / off button (52 px, the whole cell wide, the same spot on both tabs).
+- The Mine tab is mining only: the raid scene and its caption (what the CPU does now), the mining tiles (speed, shares
+  and blocks this session, earned this session, mined today) with the CPU threads, the controls band (Start mining /
+  Stop mining, which sends `mining.set` as the bar's switch does, so the two always agree; "Start with the wallet", the
+  `start_mining` setting; where it mines, goose pool with its address or solo), the chain strip with the newest blocks,
+  and a goose pool card from `pool.stats` (what mining brought this wallet today, this week and all time is summed in
+  the page from `wallet.activity`, mined and pool lines). It has no science card.
+- The Science tab is Kessler@Home only: while a setup step is left, one strip of four dots (client, account, team,
+  linked) with "Finish setup", which opens the steps in Settings; the GPU now (the scene, the task's progress, the GPU's
+  temperature, tasks an hour), the science vault for this wallet, the GPU effort slider (`gpu_pct`, 30 to 100, with
+  − and +; it moves with the bar's slider, never turns science on or ends a pause, and says in one line when the
+  wallet only keeps it: `gpu_pct_live` false, or no BOINC), one controls band (Turn science on / off in the big
+  button, which reads "Resume now" while paused; pause, with "Turn science off" while paused; on battery; heat limit),
+  then a team 79 row from `pool.team` (place, place by recent credit, team credit a day, credit to the next place).
+  While the account is not linked, one line says this work may not be paid. Numbers the wallet does not have yet are
+  marked COMING. The link card stays under Science projects.
+- Tab order in the side rail: Wallet, Mine, Science, Pool, Explorer, Settings. Science's icon is a graphics card (the GPU), Pool's a CPU chip. The CPU mining side is labeled "RandomX" (the Pool tab's "MINING · RANDOMX", the Mine tab's "RandomX pool" card), never "goose pool", which on screen means the GPU science side. Only display words changed: the pool address, `pool_url` and the commands are the same. If the work algorithm changes, change these labels with it.
+- The Pool tab itself only shows: it never switches science or mining (the bar under it does). What the pool does not serve (an older pool, or a number it has not read yet) shows as a dash with a plain line under it, never as COMING: a dash means "not known".
+  Its goose has no teeth (his mouth opens to 0.28 at most).
+- Copying (an address) uses `navigator.clipboard`, falling back to `document.execCommand("copy")`.
+- Never show a full secret anywhere but the words screen; never put a password or the words in a URL,
+  `localStorage` or a log.
+- Every tab has a small bug button (issue #200), a bug icon with the word "Report" and the tooltip "Report a bug": at the foot of the rail on a wide window, in the top right corner on a phone (the tab's top row leaves room for it, and so does the update bar). It opens the same report sheet as Settings, which names the tab it came from. It never covers a control, is a real button (keyboard, focus ring) and has a border in Windows contrast themes.
+- In light mode ("mini") every balance is labeled "reported by the pool". Settings has a plain "Run my own node" switch (`own_node`) that says what each side means: light and quick but trusting the goose pool, or checking everything itself with more disk and memory. The window title is "Goose3 wallet".
+- Settings order, top to bottom: Your wallet (Backup, Sign a message, Check a proof, three tiles), the Kessler@Home setup steps,
+  Mining intensity, "Everything else looks after itself", Security with Updates, then Advanced. Only the order moved: each button keeps its command.
+- A passphrase is an advanced choice at setup, off by default, typed twice, with the warning from
+  `wallet.create` shown plainly.

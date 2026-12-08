@@ -1,0 +1,13 @@
+[package]
+name = "goose-fuzz"
+version = "1.8.0"
+edition = "2021"
+publish = false
+description = "A fuzzer on stable Rust: mutated inputs (seeded by spec/vectors) to everything a peer, a pool or a file can hand the node and the wallet. A panic is a bug; the input is printed for regress/."
+
+[dependencies]
+goose-rules = { path = "../goose-rules" }
+goose-node = { path = "../goose-node" }
+goose-wallet = { path = "../goose-wallet" }
+goose-update = { path = "../goose-update" }
+serde_json = { version = "1" }

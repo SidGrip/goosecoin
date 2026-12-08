@@ -1,0 +1,47 @@
+# Sends the program files of a PUBLISHED Goose3 wallet release to VirusTotal, so the VirusTotal links in its
+# notes show a scan. Run it by hand (Actions > "virustotal scan" > Run workflow) with the release tag.
+# It only reads the release: it builds nothing and never changes the release, its files or its notes.
+# New releases are sent by the release build itself (goosecoin-wallet-release.yml); this is for a release
+# made before VT_API_KEY was set, or to send the files again.
+name: virustotal scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example goosecoin-wallet-1.0.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download the release files and check them against SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in goosecoin-wallet-*) ;; *) echo "::error::not a wallet release tag: $TAG"; exit 1;; esac
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist -p 'goosecoin-wallet-*' -p SHA256SUMS.txt
+          rm -f dist/goosecoin-wallet-manifest.json dist/goosecoin-wallet-manifest.json.sig
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ls -l dist
+      - name: Send them to VirusTotal (with the VT_API_KEY secret)
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$VT_API_KEY" ] || { echo "::error::the VT_API_KEY secret isn't set"; exit 1; }
+          echo "### VirusTotal" >> "$GITHUB_STEP_SUMMARY"
+          for f in dist/goosecoin-wallet-*; do
+            sha=$(sha256sum "$f" | cut -d' ' -f1)
+            url=$(curl -fsS -H "x-apikey: $VT_API_KEY" https://www.virustotal.com/api/v3/files/upload_url | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"])')
+            curl -fsS -H "x-apikey: $VT_API_KEY" -F "file=@$f" "$url" >/dev/null
+            echo "- [$(basename "$f")](https://www.virustotal.com/gui/file/$sha)" >> "$GITHUB_STEP_SUMMARY"
+            sleep 20                  # the free API allows 4 requests a minute
+          done

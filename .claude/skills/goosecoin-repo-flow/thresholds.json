@@ -1,0 +1,18 @@
+{
+  "_note": "WARN at the first number, STOP at the second. Change these, not health.py. Merges before flow_start (when this flow began) are not judged.",
+  "flow_start": "2026-12-04T09:00:00Z",
+  "keep_branches": ["main", "release-log"],
+  "open_prs": [4, 7],
+  "open_prs_same_area": [3, 4],
+  "pr_age_days": [3, 7],
+  "pr_lines": [400, 1000],
+  "merges_last_24h": [10, 20],
+  "unreviewed_merges_7d": [1, 4],
+  "minutes_open_before_merge": 10,
+  "stale_branches": [3, 8],
+  "needs_g_age_days": [2, 5],
+  "open_plans": [2, 3],
+  "lines_exempt_paths": ["spec/vectors/", "Cargo.lock", "chain3/goosenode/scenarios/"],
+  "version_files": ["node/crates/goose-wallet-app/Cargo.toml", "Cargo.toml"],
+  "doc_paths": [".md", "docs/", "LICENSE"]
+}

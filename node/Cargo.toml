@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/goose-ffi", "crates/goose-rules", "crates/goose-vectors", "crates/goose-node", "crates/goose-wallet", "crates/goose-wallet-app", "crates/goose-fuzz", "crates/goose-update"]
+
+[profile.dev]
+# The `cc` crate compiles the ML-DSA C code at the Rust opt level, so keep it
+# optimised even in debug builds (RandomX is always built in Release by cmake).
+opt-level = 2
+
+[profile.release]
+# Consensus code must never wrap silently: an arithmetic overflow stops the program instead (the
+# Python reference has no fixed widths at all, so a wrap would be a fork, a stop is only a fault).
+overflow-checks = true

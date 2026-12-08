@@ -1,0 +1,475 @@
+//! Signing in to Kessler@Home on the wallet's own BOINC, with stand-ins for the client (`common`) and the site (Unix):
+//! the jobs behind `science.sign_in`, `science.sign_out` and `science.join_team`, and what they must never leave
+//! behind: the password, its hash and the account key are in no file the wallet writes, no log and no answer.
+#![cfg(unix)]
+
+mod common;
+
+use common::{Fake, Kind};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use goose_wallet_app::backend::{Backend, Config, Edition};
+use goose_wallet_app::kessler::{passwd_hash, Page, Web};
+
+const EMAIL: &str = "Pilot.Goose@Example.org";
+const PASSWORD: &str = "canary-pw-7Qz!x";
+const KEY: &str = "00112233445566778899aabbccddeeff";
+
+/// The site: one account, a team that is joined by the form's POST, and a log of every request it saw.
+struct Site {
+    log: Mutex<Vec<String>>,
+    joined: Mutex<bool>,
+    /// Whether the team page has a join link (a site that changed its pages has none).
+    has_link: bool,
+}
+
+impl Web for Site {
+    fn get(&self, target: &str, cookie: Option<&str>) -> Result<Page, String> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("GET {target} cookie={}", cookie.unwrap_or("-")));
+        let page = |body: &str| {
+            Ok(Page {
+                status: 200,
+                body: body.to_string(),
+                location: None,
+            })
+        };
+        if target.starts_with("/lookup_account.php") {
+            let want = format!(
+                "email_addr={}&passwd_hash={}",
+                goose_wallet_app::kessler::urlencode(EMAIL),
+                passwd_hash(PASSWORD, EMAIL)
+            );
+            return if target.ends_with(&want) {
+                page(&format!(
+                    "<account_out><authenticator>{KEY}</authenticator></account_out>"
+                ))
+            } else {
+                page("<error><error_num>-206</error_num><error_msg>Bad password</error_msg></error>")
+            };
+        }
+        match target {
+            "/home.php" if *self.joined.lock().unwrap() => page("<a href=\"team_display.php?teamid=79\">GOOSECOIN</a>"),
+            "/home.php" => page("<p>no team</p>"),
+            t if t.starts_with("/team_display.php") && self.has_link => page("<a href=\"team_join.php?teamid=79\">Join this team</a>"),
+            t if t.starts_with("/team_join.php") => {
+                page("<form method=\"post\" action=\"team_join_action.php\"><input type=\"hidden\" name=\"teamid\" value=\"79\"><input type=\"submit\" name=\"submit\" value=\"Yes\"></form>")
+            }
+            _ => page("<p>nothing</p>"),
+        }
+    }
+    fn post(&self, target: &str, cookie: &str, form: &str) -> Result<Page, String> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("POST {target} {form} cookie={cookie}"));
+        *self.joined.lock().unwrap() = true;
+        Ok(Page {
+            status: 302,
+            body: String::new(),
+            location: Some("home.php".into()),
+        })
+    }
+}
+
+fn wallet(dir: &Path, f: &Fake, site: Arc<Site>, port: u16) -> Arc<Backend> {
+    let b = Backend::open(Config {
+        edition: Some(Edition::Mini),
+        data: dir.to_path_buf(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: Some("http://127.0.0.1:9".into()),
+        allow_private_peers: false,
+    })
+    .unwrap();
+    b.set_science_port(port);
+    b.set_science_bundle(f.bundle.clone());
+    b.set_science_web(site);
+    b
+}
+
+fn site(has_link: bool) -> Arc<Site> {
+    Arc::new(Site {
+        log: Mutex::new(vec![]),
+        joined: Mutex::new(false),
+        has_link,
+    })
+}
+
+/// Reads `science.status` until `account` is not "working" (the job's end), as the screens do.
+fn finish(b: &Backend) -> Value {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let s = b.call("science.status", &json!({}));
+        if s["account"] != "working" {
+            return s;
+        }
+        assert!(Instant::now() < end, "the job did not end: {s}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Waits for `f`, up to 15 s. A wait on the client leaving drives the science look itself (the app's science thread
+/// does that every second): the look that ends the client can come before the job lets go of it, and then no
+/// later look would come in the test, which made it time out now and then.
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while !f() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn files_under(d: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(d) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                files_under(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+}
+
+#[test]
+fn signing_in_signs_out_and_leaves_no_secret_behind() {
+    let dir = std::env::temp_dir().join(format!("goose-account-wallet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fake::new("flow", Kind::Good, 31990);
+    let site = site(true);
+    let b = wallet(&dir, &f, site.clone(), 31990);
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(
+        (s["client"].as_str(), s["account"].as_str(), s["team_state"].as_str()),
+        (Some("bundled"), Some("none"), Some("unknown")),
+        "{s}"
+    );
+
+    // refused at once: an empty field
+    assert_eq!(
+        b.call("science.sign_in", &json!({"email": "", "password": "x"}))["ok"],
+        false
+    );
+    assert_eq!(
+        b.call("science.sign_in", &json!({"email": EMAIL, "password": ""}))["ok"],
+        false
+    );
+
+    // a wrong password ends as "failed", in words that do not repeat what was typed
+    let r = b.call(
+        "science.sign_in",
+        &json!({"email": EMAIL, "password": "not the password"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let s = finish(&b);
+    assert_eq!(s["account"], "failed", "{s}");
+    assert_eq!(s["setup_note"], "Kessler@Home says the password is wrong.");
+    assert!(
+        !f.read("cmd.log").contains("project_attach"),
+        "nothing is handed to BOINC for a wrong password"
+    );
+
+    // the right one: the client starts, the key is handed over, the team is joined, the client leaves (science is off)
+    let r = b.call("science.sign_in", &json!({"email": EMAIL, "password": PASSWORD}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["account"], "working", "answers at once with the job running: {r}");
+    // a second one while it runs is refused
+    let again = b.call("science.sign_in", &json!({"email": EMAIL, "password": PASSWORD}));
+    assert_eq!(again["ok"], false, "{again}");
+    let s = finish(&b);
+    assert_eq!(
+        (s["account"].as_str(), s["team_state"].as_str()),
+        (Some("signed in"), Some("joined")),
+        "{s}"
+    );
+    assert_eq!(s["setup_note"], "");
+    assert_eq!(s["gpu"], "off", "signing in does not turn science on");
+    until("the client has left", || {
+        b.science_tick();
+        !f.up()
+    });
+    assert_eq!(f.read("state/gpu"), "never");
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(
+        s["account"], "signed in",
+        "still signed in with the client stopped: {s}"
+    );
+
+    // the site saw the hash (BOINC's own login) and the key as the cookie, and the form was posted once
+    let log = site.log.lock().unwrap().join("\n");
+    assert!(
+        log.contains(&format!("passwd_hash={}", passwd_hash(PASSWORD, EMAIL))),
+        "{log}"
+    );
+    assert_eq!(log.matches("POST ").count(), 1, "{log}");
+    assert!(log.contains(&format!("cookie={KEY}")));
+
+    // nothing the wallet wrote, logged or answered holds the password or its hash; the key is only where BOINC keeps it
+    let hash = passwd_hash(PASSWORD, EMAIL);
+    let mut files = vec![];
+    files_under(&dir, &mut files);
+    for p in &files {
+        let text = String::from_utf8_lossy(&std::fs::read(p).unwrap()).to_string();
+        for secret in [PASSWORD, hash.as_str(), KEY] {
+            assert!(!text.contains(secret), "{} holds a secret", p.display());
+        }
+    }
+    for secret in [PASSWORD, hash.as_str()] {
+        assert!(!f.read("cmd.log").contains(secret) && !f.read("client.log").contains(secret));
+        assert!(!log.contains(&format!("cookie={secret}")) && !log.replace(&hash, "").contains(secret));
+    }
+    assert!(!f.read("client.log").contains(KEY));
+    for s in [&s, &r, &b.call("settings.get", &json!({}))] {
+        let t = s.to_string();
+        assert!(!t.contains(PASSWORD) && !t.contains(KEY) && !t.contains(&hash), "{t}");
+    }
+
+    // the person turns science on: the client comes back, still signed in
+    let s = b.call("science.set", &json!({"gpu": "on"}));
+    assert_eq!(s["gpu"], "on");
+    until("up again", || f.up());
+    until("it names the account", || {
+        b.call("science.status", &json!({}))["account_name"] == "Pilot Goose"
+    });
+
+    // signing out: science off, the account is let go of, the client leaves
+    let r = b.call("science.sign_out", &json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let s = finish(&b);
+    assert_eq!(
+        (s["account"].as_str(), s["gpu"].as_str(), s["account_name"].is_null()),
+        (Some("none"), Some("off"), true),
+        "{s}\n{}",
+        f.read("cmd.log")
+    );
+    until("the client has left", || {
+        b.science_tick();
+        !f.up()
+    });
+    assert!(
+        !f.bundle.data.join("account_kesslerathome.org.xml").exists(),
+        "the key is gone from the client's folder"
+    );
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_team_join_that_fails_does_not_undo_the_sign_in_and_can_be_tried_again() {
+    let dir = std::env::temp_dir().join(format!("goose-account-team-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fake::new("team", Kind::Good, 31989);
+    let b = wallet(&dir, &f, site(false), 31989);
+    b.call("science.sign_in", &json!({"email": EMAIL, "password": PASSWORD}));
+    let s = finish(&b);
+    assert_eq!(
+        (s["account"].as_str(), s["team_state"].as_str()),
+        (Some("signed in"), Some("not joined")),
+        "{s}"
+    );
+    assert!(
+        s["setup_note"].as_str().unwrap().contains("join it on the web site"),
+        "{s}"
+    );
+    until("the client has left", || {
+        b.science_tick();
+        !f.up()
+    });
+    // trying again reads the key from the client's own folder and asks the site again
+    let r = b.call("science.join_team", &json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let s = finish(&b);
+    assert_eq!(s["team_state"], "not joined", "{s}");
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn without_a_bundled_client_the_commands_are_refused_in_words() {
+    let dir = std::env::temp_dir().join(format!("goose-account-none-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let b = Backend::open(Config {
+        edition: Some(Edition::Mini),
+        data: dir.clone(),
+        net: "goosecoin-3-test".into(),
+        test_params: vec![],
+        genesis_time: None,
+        peers: vec![],
+        pool_url: Some("http://127.0.0.1:9".into()),
+        allow_private_peers: false,
+    })
+    .unwrap();
+    b.set_science_port(31988);
+    for (n, a) in [
+        ("science.sign_in", json!({"email": "a@b.c", "password": "x"})),
+        ("science.join_team", json!({})),
+        ("science.sign_out", json!({})),
+    ] {
+        let r = b.call(n, &a);
+        assert_eq!(r["ok"], false, "{n}: {r}");
+        assert!(
+            r["error"].as_str().is_some_and(|e| e.contains("no BOINC of its own")),
+            "{n}: {r}"
+        );
+    }
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(s["account"], "none");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client that cannot start (wallet 1.4.0 on Windows: its password file could not be written): signing out
+/// answers at once, turns science off whatever happens and ends with words, never a job that hangs. A second
+/// sign-out while one runs is refused in words and still leaves science off.
+#[test]
+fn signing_out_when_the_client_cannot_start_ends_in_words_with_science_off() {
+    let dir = std::env::temp_dir().join(format!("goose-account-noclient-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fake::new("noclient", Kind::Good, 31993);
+    let b = wallet(&dir, &f, site(true), 31993);
+    // a folder where the password file goes: nothing can be written there, on any system
+    std::fs::create_dir_all(f.bundle.data.join("gui_rpc_auth.cfg/x")).unwrap();
+    std::fs::write(f.bundle.data.join("account_kesslerathome.org.xml"), "<account/>").unwrap();
+    let s = b.call("science.set", &json!({"gpu": "on"}));
+    assert!(
+        s["boinc"].as_str().unwrap().contains("not a plain file"),
+        "the real reason, not just that a file exists: {s}"
+    );
+
+    let t = Instant::now();
+    let r = b.call("science.sign_out", &json!({}));
+    assert!(t.elapsed() < Duration::from_secs(2), "answers at once");
+    assert_eq!((r["ok"].as_bool(), r["gpu"].as_str()), (Some(true), Some("off")), "{r}");
+    let s = finish(&b);
+    assert_eq!(s["gpu"], "off", "{s}");
+    assert!(
+        s["setup_note"].as_str().unwrap().contains("science client's password"),
+        "says why: {s}"
+    );
+    assert!(!f.up(), "no client was started");
+
+    // science back on, then two sign-outs at once: the second is refused in words, science is off all the same
+    b.call("science.set", &json!({"gpu": "on"}));
+    b.account_hold_for_test(true);
+    let r = b.call("science.sign_out", &json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("sign-out is running"), "{r}");
+    assert_eq!(b.call("science.status", &json!({}))["gpu"], "off");
+    b.account_hold_for_test(false);
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_installed_boincs_account_is_used_only_when_asked_and_leaves_no_secret_behind() {
+    let dir = std::env::temp_dir().join(format!("goose-account-installed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fake::new("installed", Kind::Good, 31991);
+    let site = site(true);
+    let b = wallet(&dir, &f, site.clone(), 31991);
+
+    // no installed BOINC with the account: nothing is offered, and asking changes nothing
+    let theirs = dir.join("installed-boinc");
+    b.set_installed_dirs(vec![theirs.clone()]);
+    let s = b.call("science.status", &json!({}));
+    assert_eq!(s["installed_account"], false, "{s}");
+    let r = b.call("science.use_installed_account", &json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+
+    // a link or a pipe in that place is not an account file: nothing is offered
+    std::fs::create_dir_all(&theirs).unwrap();
+    let file = theirs.join("account_kesslerathome.org.xml");
+    std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+    assert_eq!(b.call("science.status", &json!({}))["installed_account"], false);
+    std::fs::remove_file(&file).unwrap();
+
+    // a file that is not an account file is offered (it opens) but refused in words when used
+    std::fs::write(&file, "<account>nothing here</account>").unwrap();
+    assert_eq!(b.call("science.status", &json!({}))["installed_account"], true);
+    let r = b.call("science.use_installed_account", &json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let s = finish(&b);
+    assert_eq!(s["account"], "failed", "{s}");
+    assert_eq!(s["setup_note"], "the Kessler@Home account in your BOINC could not be read");
+    assert!(!f.read("cmd.log").contains("project_attach"));
+
+    // a real one: the wallet's own client is given the key, the team is joined; nothing else of BOINC's is touched
+    std::fs::write(&file, format!("<account>\n<master_url>https://kesslerathome.org/</master_url>\n<authenticator>{KEY}</authenticator>\n</account>\n")).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let r = b.call("science.use_installed_account", &json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let s = finish(&b);
+    assert_eq!((s["account"].as_str(), s["team_state"].as_str()), (Some("signed in"), Some("joined")), "{s}");
+    assert_eq!(s["gpu"], "off", "using the account does not turn science on");
+    assert_eq!(s["installed_account"], false, "signed in: no more asking: {s}");
+    assert_eq!(std::fs::read(&file).unwrap(), before, "their BOINC's file is only read");
+    assert!(f.read("cmd.log").contains("project_attach"));
+
+    // signed in already: a second account is refused until the person signs out
+    let r = b.call("science.use_installed_account", &json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+
+    // the key is where BOINC keeps it, in no answer and in no file the wallet wrote
+    let mut files = vec![];
+    files_under(&dir, &mut files);
+    for p in files.iter().filter(|p| !p.starts_with(&theirs) && p.file_name().is_none_or(|n| n != "account_kesslerathome.org.xml")) {
+        let text = String::from_utf8_lossy(&std::fs::read(p).unwrap()).to_string();
+        assert!(!text.contains(KEY), "{} holds the key", p.display());
+    }
+    for v in [&s, &r, &b.call("settings.get", &json!({}))] {
+        assert!(!v.to_string().contains(KEY));
+    }
+    assert!(!f.read("client.log").contains(KEY));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pasted account key signs in like the one read from a BOINC account file: format checked at once, the key is
+/// in no error, answer or file the wallet writes.
+#[test]
+fn a_pasted_account_key_signs_in_and_is_kept_nowhere() {
+    let dir = std::env::temp_dir().join(format!("goose-app-pastekey-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fake::new("pastekey", Kind::Good, 31992);
+    let site = site(true);
+    let b = wallet(&dir, &f, site.clone(), 31992);
+
+    // refused at once, and the refusal does not repeat what was typed
+    for bad in ["", "   ", "not a key", "570_xyz", "570_00112233445566778899aabbccddee"] {
+        let r = b.call("science.sign_in_key", &json!({"key": bad}));
+        assert_eq!(r["ok"], false, "{r}");
+        if !bad.trim().is_empty() {
+            assert!(!r.to_string().contains(bad), "{r}");
+        }
+    }
+    assert!(!f.read("cmd.log").contains("project_attach"));
+
+    // the form the Kessler site shows: user id, underscore, 32 hex digits (whitespace around it is dropped)
+    let pasted = format!("  570_{KEY}\n");
+    let r = b.call("science.sign_in_key", &json!({"key": pasted}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["account"], "working", "{r}");
+    let again = b.call("science.sign_in_key", &json!({"key": KEY}));
+    assert_eq!(again["ok"], false, "one at a time: {again}");
+    let s = finish(&b);
+    assert_eq!((s["account"].as_str(), s["team_state"].as_str()), (Some("signed in"), Some("joined")), "{s}");
+    assert_eq!(s["gpu"], "off", "signing in does not turn science on");
+    assert!(f.read("cmd.log").contains("project_attach"));
+    assert!(!s.to_string().contains(KEY), "{s}");
+    assert!(!f.read("client.log").contains(KEY));
+
+    let mut files = vec![];
+    files_under(&dir, &mut files);
+    for p in files.iter() {
+        let text = String::from_utf8_lossy(&std::fs::read(p).unwrap()).to_string();
+        assert!(!text.contains(KEY), "{} holds the key", p.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,722 @@
+//! The peers a node knows, their points, and whom to ask (brief: "Peers and sync"; net/peers.py).
+//!
+//! At most PEERS_OUT peers are asked (outgoing). The ones the operator named come first and are
+//! always kept; the rest are filled up from `peers` answers. A peer that fails PEER_FAILS times in a
+//! row or reaches PEER_POINTS points is replaced. The last operator-named peer is never dropped for
+//! being slow or unreachable, only for being on another chain.
+//!
+//! Every peer lives in one table under one lock and is named by its URL; nothing outside holds a
+//! reference to a peer.
+
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use indexmap::IndexMap;
+use goose_rules::bigint::U512;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{json, Value};
+
+use super::client::is_public_str;
+use super::limits::NetLimits;
+use super::wire;
+
+const DAY: f64 = 24.0 * 3600.0;
+/// The port nodes listen on by default: always allowed for a learned address.
+const DEFAULT_PORT: u16 = 8470;
+
+/// A number below `n` (n > 0), from the system's random source.
+fn rand_below(n: usize) -> usize {
+    let mut b = [0u8; 8];
+    if SystemRandom::new().fill(&mut b).is_err() {
+        return 0;
+    }
+    (u64::from_le_bytes(b) % n as u64) as usize
+}
+
+#[derive(Clone)]
+pub struct News {
+    pub kind: &'static str,
+    pub payload: Vec<u8>,
+}
+
+pub struct Peer {
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub named: bool,
+    pub ip: Option<String>,
+    pub fails: u32,
+    pub points: u32,
+    pub last_ok: Option<f64>,
+    /// height, work, tip as the peer stated them last (decimal, decimal, hex)
+    pub info: Option<(String, String, String)>,
+    /// the same height and work as numbers, for judging whether we are behind this peer
+    pub claim: Option<(u64, U512)>,
+    pub next_poll: f64,
+    pub busy: bool,
+    pub news: VecDeque<News>,
+    pub news_bytes: usize,
+    pub other_chain: bool,
+    /// told to the core with peer_connected
+    pub connected: bool,
+    pub first_seen: f64,
+    /// polls in a row that claimed more work and gave no headers for it
+    pub empty: u32,
+    /// the peer that told us this address (learned peers only)
+    pub source: Option<String>,
+    /// resting after failures: not asked again before this time (0: not resting)
+    pub retry_at: f64,
+    /// it had not answered yet when it was picked to be asked
+    pub picked_unproven: bool,
+    /// when it was picked to be asked
+    pub picked_at: f64,
+    /// resting after failures and not asked since
+    pub resting: bool,
+}
+
+impl Peer {
+    fn new(url: &str, named: bool, parsed: (String, String, u16), now: f64) -> Peer {
+        Peer {
+            url: url.to_string(),
+            scheme: parsed.0,
+            host: parsed.1,
+            port: parsed.2,
+            named,
+            ip: None,
+            fails: 0,
+            points: 0,
+            last_ok: None,
+            info: None,
+            claim: None,
+            next_poll: now,
+            busy: false,
+            news: VecDeque::new(),
+            news_bytes: 0,
+            other_chain: false,
+            connected: false,
+            first_seen: now,
+            empty: 0,
+            source: None,
+            retry_at: 0.0,
+            picked_unproven: false,
+            picked_at: 0.0,
+            resting: false,
+        }
+    }
+
+    /// Has answered on our chain at least once.
+    fn proven(&self) -> bool {
+        self.last_ok.is_some()
+    }
+
+    /// The machine it is on: its address once reached, else its host name.
+    fn ip_key(&self) -> &str {
+        self.ip.as_deref().unwrap_or(&self.host)
+    }
+
+    /// Its network: the /16 of an IPv4 address, the /64 of an IPv6 one (else the host name).
+    fn net_key(&self) -> String {
+        match self.ip_key().parse::<IpAddr>() {
+            Ok(IpAddr::V4(a)) => format!("{}.{}", a.octets()[0], a.octets()[1]),
+            Ok(IpAddr::V6(a)) => match a.to_ipv4_mapped() {
+                Some(v4) => format!("{}.{}", v4.octets()[0], v4.octets()[1]),
+                None => a.segments()[..4].iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(":"),
+            },
+            Err(_) => self.host.clone(),
+        }
+    }
+
+    /// Learned addresses must resolve to a public address; named ones are the operator's.
+    pub fn public_only(&self, allow_private: bool) -> bool {
+        !self.named && !allow_private
+    }
+}
+
+/// What a task needs to reach a peer, copied out of the table.
+#[derive(Clone)]
+pub struct Target {
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub public_only: bool,
+}
+
+struct Inner {
+    /// url -> Peer, every one we may try (bounded)
+    known: IndexMap<String, Peer>,
+    /// urls, at most PEERS_OUT, the ones asked
+    active: Vec<String>,
+    /// urls dropped (until when), so that they are not learned again at once
+    removed: IndexMap<String, f64>,
+    rng: u64,
+    /// asked peers that a returning peer took the place of (the sync lets the core know)
+    evicted: Vec<String>,
+    t0: Instant,
+    /// learned peers are held to one asked peer for each address (off when private addresses are allowed)
+    strict: bool,
+}
+
+pub struct Peers {
+    lim: NetLimits,
+    t0: Instant,
+    allow_private: bool,
+    /// the wall clock of the node (with its offset), for `seen` in /local/status
+    now_fn: fn(i64) -> i64,
+    offset: i64,
+    g: Mutex<Inner>,
+}
+
+fn unix_now(offset: i64) -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + offset
+}
+
+impl Inner {
+    fn fill(&mut self, want: usize) {
+        let known = &self.known;
+        self.active.retain(|u| known.contains_key(u));
+        let now = self.t0.elapsed().as_secs_f64();
+        while self.active.len() < want {
+            let asked: Vec<&Peer> = self.active.iter().filter_map(|u| self.known.get(u)).collect();
+            // best first: operator-named, then ones that answered, then those whose network holds the
+            // fewest asked peers, then the fewest points and failures, then the oldest
+            let best = self
+                .known
+                .values()
+                .filter(|p| !self.active.contains(&p.url) && !p.other_chain && p.retry_at <= now)
+                .filter(|p| p.named || !self.strict || !asked.iter().any(|q| q.ip_key() == p.ip_key()))
+                .min_by(|a, b| {
+                    let crowd = |p: &Peer| asked.iter().filter(|q| q.net_key() == p.net_key()).count();
+                    (!a.named, !a.proven(), crowd(a), a.points, a.fails)
+                        .cmp(&(!b.named, !b.proven(), crowd(b), b.points, b.fails))
+                        .then(a.first_seen.partial_cmp(&b.first_seen).unwrap_or(std::cmp::Ordering::Equal))
+                })
+                .map(|p| p.url.clone());
+            match best {
+                Some(u) => {
+                    let p = self.known.get_mut(&u).unwrap();
+                    p.picked_unproven = !p.proven();
+                    p.picked_at = now;
+                    p.resting = false;
+                    self.active.push(u);
+                }
+                None => break,
+            }
+        }
+        self.make_room(now);
+    }
+
+    /// A peer that answered lately, failed and has rested takes the place of a learned peer that had
+    /// not answered when it was picked (the stranger picked last), once, so that strangers cannot
+    /// keep the slots for good. A peer that is in the middle of a task is not pushed out.
+    fn make_room(&mut self, now: f64) {
+        let mut back: Vec<&Peer> = self
+            .known
+            .values()
+            .filter(|p| p.resting && p.retry_at <= now && !self.active.contains(&p.url))
+            .filter(|p| !p.named && !p.other_chain && p.last_ok.is_some_and(|t| now - t <= DAY))
+            .collect();
+        back.sort_by(|a, b| {
+            (a.points, a.fails)
+                .cmp(&(b.points, b.fails))
+                .then(a.first_seen.partial_cmp(&b.first_seen).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let back: Vec<String> = back.into_iter().map(|p| p.url.clone()).collect();
+        for b in back {
+            // the stranger that never answered first, then the one picked last
+            let victim = self
+                .active
+                .iter()
+                .filter_map(|u| self.known.get(u))
+                .filter(|p| !p.named && p.picked_unproven && !p.busy)
+                .max_by(|x, y| {
+                    (!x.proven(), x.picked_at)
+                        .partial_cmp(&(!y.proven(), y.picked_at))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|p| p.url.clone());
+            let Some(victim) = victim else { return };
+            let ip = self.known[&b].ip_key().to_string();
+            if self.strict && self.active.iter().filter(|u| **u != victim).any(|u| self.known[u].ip_key() == ip) {
+                continue;
+            }
+            let Some(i) = self.active.iter().position(|u| *u == victim) else { return };
+            self.active[i] = b.clone();
+            let p = self.known.get_mut(&b).unwrap();
+            p.resting = false;
+            p.picked_unproven = false;
+            p.picked_at = now;
+            self.known.get_mut(&victim).unwrap().picked_unproven = false;
+            self.evicted.push(victim);
+        }
+    }
+
+    fn last_named(&self, url: &str) -> bool {
+        let p = &self.known[url];
+        p.named && !self.known.values().any(|q| q.named && q.url != url && !q.other_chain)
+    }
+
+    fn drop_peer(&mut self, url: &str, lim: &NetLimits) {
+        self.active.retain(|u| u != url);
+        let (named, other) = match self.known.get(url) {
+            Some(p) => (p.named, p.other_chain),
+            None => return,
+        };
+        if !named || other {
+            self.known.shift_remove(url);
+        }
+        if !named {
+            let now = self.t0.elapsed().as_secs_f64();
+            // a peer on another chain is not wanted back for a long time
+            let wait = if other { lim.peer_other_chain_seconds } else { lim.peer_retry_seconds };
+            self.removed.insert(url.to_string(), now + wait);
+            while self.removed.len() > 1024 {
+                self.removed.shift_remove_index(0);
+            }
+        } else if let Some(p) = self.known.get_mut(url) {
+            p.fails = 0;
+            if !other {
+                p.points = 0;
+            }
+        }
+        self.fill(lim.peers_out);
+    }
+
+    fn maybe_drop(&mut self, url: &str, lim: &NetLimits) -> bool {
+        let Some(p) = self.known.get(url) else { return false };
+        if p.fails < lim.peer_fails && p.points < lim.peer_points {
+            return false;
+        }
+        if self.last_named(url) {
+            return false; // never the last named peer, for being slow or bad
+        }
+        if !p.named
+            && p.last_ok.is_some_and(|t| self.t0.elapsed().as_secs_f64() - t <= DAY)
+            && p.points < lim.peer_points
+        {
+            // one that answered before is only resting after failures: it stays known, out of the
+            // asked set for a while, and comes back before any stranger
+            let now = self.t0.elapsed().as_secs_f64();
+            let p = self.known.get_mut(url).unwrap();
+            p.fails = 0;
+            p.retry_at = now + lim.peer_rest_seconds;
+            p.resting = true;
+            self.active.retain(|u| u != url);
+            self.fill(lim.peers_out);
+            return true;
+        }
+        self.drop_peer(url, lim);
+        true
+    }
+
+    fn random(&mut self) -> f64 {
+        // xorshift64*: only to spread the polls of peers over time
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+impl Peers {
+    pub fn new(lim: NetLimits, allow_private: bool, offset: i64) -> Peers {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1)
+            | 1;
+        let t0 = Instant::now();
+        Peers {
+            lim,
+            t0,
+            allow_private,
+            now_fn: unix_now,
+            offset,
+            g: Mutex::new(Inner {
+                known: IndexMap::new(),
+                active: Vec::new(),
+                removed: IndexMap::new(),
+                rng: seed,
+                evicted: Vec::new(),
+                t0,
+                strict: !allow_private,
+            }),
+        }
+    }
+
+    pub fn mono(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+
+    pub fn random(&self) -> f64 {
+        self.g.lock().unwrap().random()
+    }
+
+    // ------------------------------------------------------------ adding
+    pub fn add_named(&self, url: &str) -> Result<(), String> {
+        let parsed = wire::peer_address(url).ok_or_else(|| format!("not a peer address: {url:?}"))?;
+        let now = self.mono();
+        let mut g = self.g.lock().unwrap();
+        match g.known.get_mut(url) {
+            Some(p) => p.named = true,
+            None => {
+                g.known.insert(url.to_string(), Peer::new(url, true, parsed, now));
+            }
+        }
+        g.fill(self.lim.peers_out);
+        Ok(())
+    }
+
+    /// An address kept from an earlier run: a candidate like a learned one, not a named one.
+    pub fn add_saved(&self, url: &str) -> bool {
+        let Some(parsed) = wire::peer_address(url) else { return false };
+        let now = self.mono();
+        let mut g = self.g.lock().unwrap();
+        if g.known.contains_key(url) || g.known.len() >= self.lim.peers_known {
+            return false;
+        }
+        let mut p = Peer::new(url, false, parsed, now);
+        p.source = Some("saved".to_string());
+        g.known.insert(url.to_string(), p);
+        g.fill(self.lim.peers_out);
+        true
+    }
+
+    /// From a `peers` answer of the peer `source`. Returns true if it is a new candidate.
+    /// A source teaches only a few at a time, a host only a few ports, and an address that never
+    /// answered cannot push out one that did.
+    pub fn learn(&self, url: &str, source: &str) -> bool {
+        let Some(parsed) = wire::peer_address(url) else { return false };
+        let now = self.mono();
+        let mut g = self.g.lock().unwrap();
+        if g.known.contains_key(url) {
+            return false;
+        }
+        if g.removed.get(url).is_some_and(|until| now < *until) {
+            return false;
+        }
+        let taught = g.known.values().filter(|q| q.source.as_deref() == Some(source)).count();
+        if taught >= self.lim.peers_per_source {
+            return false;
+        }
+        if g.strict && parsed.2 != DEFAULT_PORT {
+            // the same host by name, or by the address it was reached at
+            let mut ips: Vec<String> =
+                g.known.values().filter(|q| q.host == parsed.1).filter_map(|q| q.ip.clone()).collect();
+            if parsed.1.parse::<IpAddr>().is_ok() {
+                ips.push(parsed.1.clone());
+            }
+            let ports = g
+                .known
+                .values()
+                .filter(|q| !q.named && q.port != DEFAULT_PORT)
+                .filter(|q| q.host == parsed.1 || q.ip.as_ref().is_some_and(|i| ips.contains(i)))
+                .count();
+            if ports >= self.lim.ports_per_host {
+                return false;
+            }
+        }
+        if g.known.len() >= self.lim.peers_known {
+            // a victim: not named, not asked, and not one that answered lately
+            let victims: Vec<String> = g
+                .known
+                .values()
+                .filter(|q| !q.named && !g.active.contains(&q.url) && q.last_ok.is_none_or(|t| now - t > DAY))
+                .map(|q| q.url.clone())
+                .collect();
+            if victims.is_empty() {
+                return false;
+            }
+            let v = &victims[rand_below(victims.len())];
+            g.known.shift_remove(v);
+        }
+        g.removed.shift_remove(url);
+        let mut p = Peer::new(url, false, parsed, now);
+        p.source = Some(source.to_string());
+        g.known.insert(url.to_string(), p);
+        g.fill(self.lim.peers_out);
+        true
+    }
+
+    // ------------------------------------------------------------ reading
+    /// Runs `f` on the peer with that URL, if it is still known.
+    pub fn with<T>(&self, url: &str, f: impl FnOnce(&mut Peer) -> T) -> Option<T> {
+        let mut g = self.g.lock().unwrap();
+        g.known.get_mut(url).map(f)
+    }
+
+    pub fn target(&self, url: &str) -> Option<Target> {
+        self.with(url, |p| Target {
+            url: p.url.clone(),
+            scheme: p.scheme.clone(),
+            host: p.host.clone(),
+            port: p.port,
+            public_only: p.public_only(self.allow_private),
+        })
+    }
+
+    pub fn active_urls(&self) -> Vec<String> {
+        let g = self.g.lock().unwrap();
+        g.active.iter().filter(|u| g.known.contains_key(*u)).cloned().collect()
+    }
+
+    /// Peers whose turn it is and that are not busy; they are marked busy.
+    pub fn take_due(&self, mono: f64) -> Vec<String> {
+        let mut g = self.g.lock().unwrap();
+        // resting peers come back when their time is up
+        g.fill(self.lim.peers_out);
+        let urls: Vec<String> = g.active.clone();
+        let mut out = Vec::new();
+        for u in urls {
+            if let Some(p) = g.known.get_mut(&u) {
+                if !p.busy && p.next_poll <= mono {
+                    p.busy = true;
+                    out.push(u);
+                }
+            }
+        }
+        out
+    }
+
+    /// Peers with news, connected and not busy; they are marked busy.
+    pub fn take_pushable(&self) -> Vec<String> {
+        let mut g = self.g.lock().unwrap();
+        let urls: Vec<String> = g.active.clone();
+        let mut out = Vec::new();
+        for u in urls {
+            if let Some(p) = g.known.get_mut(&u) {
+                if !p.news.is_empty() && !p.busy && p.connected {
+                    p.busy = true;
+                    out.push(u);
+                }
+            }
+        }
+        out
+    }
+
+    /// Peers that left the asked set to make room for a returning one: the sync lets the core know.
+    pub fn take_evicted(&self) -> Vec<String> {
+        std::mem::take(&mut self.g.lock().unwrap().evicted)
+    }
+
+    /// Is the peer in the asked set now?
+    pub fn asked(&self, url: &str) -> bool {
+        self.g.lock().unwrap().active.iter().any(|u| u == url)
+    }
+
+    /// Every address that may be tried, asked or not.
+    pub fn known_urls(&self) -> Vec<String> {
+        self.g.lock().unwrap().known.keys().cloned().collect()
+    }
+
+    /// Addresses that answered at least once, the most recent first, at most `max`: what a wallet
+    /// keeps between runs. Named (given) addresses are left out, the person gave those.
+    pub fn answered_urls(&self, max: usize) -> Vec<String> {
+        let g = self.g.lock().unwrap();
+        let mut v: Vec<(&String, f64)> =
+            g.known.iter().filter(|(_, p)| !p.named).filter_map(|(u, p)| p.last_ok.map(|t| (u, t))).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v.into_iter().take(max).map(|(u, _)| u.clone()).collect()
+    }
+
+    pub fn count(&self) -> usize {
+        let g = self.g.lock().unwrap();
+        g.active.len()
+    }
+
+    /// The most work any asked peer stated lately, with its height: only from peers that answered within
+    /// `fresh` seconds, were not told gone since, and are not resting on an unbacked claim (one that stated more work
+    /// and gave no headers for it must not hold the node back). None when no peer qualifies.
+    pub fn best_claim(&self, fresh: f64) -> Option<(u64, U512)> {
+        let mono = self.mono();
+        let g = self.g.lock().unwrap();
+        g.active
+            .iter()
+            .filter_map(|u| g.known.get(u))
+            .filter(|p| !p.other_chain && p.empty == 0)
+            .filter(|p| p.last_ok.is_some_and(|t| mono - t <= fresh))
+            .filter_map(|p| p.claim)
+            .max_by(|a, b| a.1.cmp(&b.1))
+    }
+
+    pub fn snapshot_list(&self) -> Vec<Value> {
+        let g = self.g.lock().unwrap();
+        let mono = self.mono();
+        let now = (self.now_fn)(self.offset);
+        g.active
+            .iter()
+            .filter_map(|u| g.known.get(u))
+            .map(|p| {
+                json!({
+                    "address": p.url,
+                    "ok": p.fails == 0 && p.last_ok.is_some(),
+                    "height": p.info.as_ref().map(|i| i.0.clone()),
+                    "seen": p.last_ok.map(|t| now - (mono - t) as i64),
+                })
+            })
+            .collect()
+    }
+
+    /// At most PEERS_ANSWER_MAX addresses of public nodes this node reached itself in the last day.
+    pub fn addresses_for_answer(&self) -> Vec<String> {
+        let now = self.mono();
+        let g = self.g.lock().unwrap();
+        let mut out = Vec::new();
+        for p in g.known.values() {
+            let Some(ok) = p.last_ok else { continue };
+            if now - ok > DAY || p.other_chain {
+                continue;
+            }
+            let Some(ip) = &p.ip else { continue };
+            if !(self.allow_private || is_public_str(ip)) {
+                continue;
+            }
+            out.push(p.url.clone());
+            if out.len() >= self.lim.peers_answer_max {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The URL of an asked peer at that address.
+    pub fn by_ip(&self, ip: &str) -> Option<String> {
+        let g = self.g.lock().unwrap();
+        g.known
+            .values()
+            .find(|p| p.ip.as_deref() == Some(ip) && g.active.contains(&p.url))
+            .map(|p| p.url.clone())
+    }
+
+    // ------------------------------------------------------------ outcomes
+    /// The peer answered on our chain. Returns false if another asked peer is at the same address:
+    /// this one is then taken out of the asked set (it stays known, and may be asked again later).
+    pub fn ok(&self, url: &str, ip: Option<&str>) -> bool {
+        let mono = self.mono();
+        let mut g = self.g.lock().unwrap();
+        let Some(p) = g.known.get_mut(url) else { return true };
+        if let Some(ip) = ip {
+            p.ip = Some(ip.to_string());
+        }
+        let (named, mine) = (p.named, p.ip.clone());
+        if g.strict && !named && mine.is_some() && g.active.iter().any(|u| u == url) {
+            let twin = g.active.iter().any(|u| u != url && g.known.get(u).is_some_and(|q| q.ip == mine));
+            if twin {
+                g.active.retain(|u| u != url);
+                g.fill(self.lim.peers_out);
+                return false;
+            }
+        }
+        let p = g.known.get_mut(url).unwrap();
+        p.fails = 0;
+        p.last_ok = Some(mono);
+        true
+    }
+
+    /// Returns true if the peer was replaced (dropped from the asked set).
+    pub fn fail(&self, url: &str, points: u32) -> bool {
+        let mut g = self.g.lock().unwrap();
+        let Some(p) = g.known.get_mut(url) else { return false };
+        p.fails += 1;
+        p.points += points;
+        g.maybe_drop(url, &self.lim)
+    }
+
+    pub fn penalise(&self, url: &str, points: u32) -> bool {
+        let mut g = self.g.lock().unwrap();
+        let Some(p) = g.known.get_mut(url) else { return false };
+        p.points += points;
+        g.maybe_drop(url, &self.lim)
+    }
+
+    pub fn mark_other_chain(&self, url: &str) {
+        let mut g = self.g.lock().unwrap();
+        if let Some(p) = g.known.get_mut(url) {
+            p.other_chain = true;
+            g.drop_peer(url, &self.lim);
+        }
+    }
+
+    /// When to ask a failing peer again: SYNC_EVERY, doubled for every failure, at most 60 seconds.
+    pub fn backoff(&self, url: &str) {
+        let mono = self.mono();
+        let every = self.lim.sync_every;
+        self.with(url, |p| p.next_poll = mono + (every * 2f64.powi(p.fails.min(4) as i32)).min(60.0));
+    }
+
+    /// The next poll. A peer that claimed more work than ours and gave no headers for it (`empty`)
+    /// is asked less often: the wait doubles each time, up to a minute (INTERFACE §2).
+    pub fn schedule(&self, url: &str) {
+        let mono = self.mono();
+        let every = self.lim.sync_every;
+        let mut g = self.g.lock().unwrap();
+        let r = g.random();
+        if let Some(p) = g.known.get_mut(url) {
+            if p.empty > 0 {
+                p.next_poll = mono + (every * 2f64.powi(p.empty.min(8) as i32)).min(60.0);
+            } else {
+                p.next_poll = mono + every * (0.8 + 0.4 * r);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ news
+    /// Put news on the queue of every asked peer except the one it came from: `exclude`, the peer it
+    /// was fetched from, or the peer at `exclude_ip` when the post came from outside. When the queue
+    /// of a peer is full (by count or bytes) the oldest news goes: a slow peer learns by asking.
+    pub fn post_news(&self, kind: &'static str, payload: &[u8], exclude_ip: Option<&str>, exclude: Option<&str>) -> usize {
+        let mut g = self.g.lock().unwrap();
+        let targets: Vec<String> = g
+            .active
+            .iter()
+            .filter(|u| g.known.get(*u).is_some_and(|p| !p.other_chain))
+            .cloned()
+            .collect();
+        // only for a public address that names one peer: behind one router or on one machine,
+        // several nodes share an address and the sender cannot be told from the others
+        let same: Vec<&String> = match exclude_ip {
+            Some(ip) if is_public_str(ip) => {
+                targets.iter().filter(|u| g.known[*u].ip.as_deref() == Some(ip)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let skip = if same.len() == 1 { Some(same[0].clone()) } else { None };
+        let mut n = 0;
+        for u in &targets {
+            if skip.as_deref() == Some(u.as_str()) || exclude == Some(u.as_str()) {
+                continue;
+            }
+            let p = g.known.get_mut(u).unwrap();
+            p.news.push_back(News { kind, payload: payload.to_vec() });
+            p.news_bytes += payload.len();
+            while p.news.len() > self.lim.peer_queue || p.news_bytes > 8 * 1024 * 1024 {
+                let old = p.news.pop_front().unwrap();
+                p.news_bytes -= old.payload.len();
+            }
+            n += 1;
+        }
+        n
+    }
+
+    pub fn take_news(&self, url: &str, limit: usize) -> Vec<News> {
+        self.with(url, |p| {
+            let mut out = Vec::new();
+            while out.len() < limit {
+                let Some(x) = p.news.pop_front() else { break };
+                p.news_bytes -= x.payload.len();
+                out.push(x);
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+}

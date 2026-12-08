@@ -1,0 +1,12 @@
+[package]
+name = "goose-vectors"
+version = "1.8.0"
+edition = "2021"
+publish = false
+description = "Runs spec/vectors against goose-rules and prints the same lines as chain3/vecgen/run.py"
+
+[dependencies]
+goose-rules = { path = "../goose-rules" }
+goose-node = { path = "../goose-node" }
+serde_json = { version = "1" }
+sha2 = "0.10"

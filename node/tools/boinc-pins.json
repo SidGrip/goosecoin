@@ -1,0 +1,11 @@
+{
+  "_why": "The BOINC client that ships beside the Windows wallet (node/docs/BOINC.md). These are the official BOINC 8.2.11 files from the Space Sciences Laboratory's Windows installer; fetch_boinc.py and package_wallet.py refuse anything else. boinc.exe is the same file the goosecoin-2 wallets bundled. Change a hash only on purpose, in its own commit, saying why.",
+  "installer_url": "https://boinc.berkeley.edu/dl/boinc_8.2.11_windows_x86_64.exe",
+  "installer_sha256": "3c9992cd3eafd90a65d45fdc8bd411abd574e657710384966672ac0e264d92cb",
+  "files": {
+    "boinc.exe": {"in_installer": "_BOINC_boinc.exe", "sha256": "a128537e55b82df661d09d982e74691eba59c306a4e3212a0ffa2eab7aad978d"},
+    "boinccmd.exe": {"in_installer": "_BOINCCMD_boinccmd.exe", "sha256": "fd04449c587817c4fc7240cd88117fe3680ff226f2f928fa86987d24b986b413"},
+    "COPYING": {"in_installer": "_BOINCDepends_COPYING", "sha256": "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b"},
+    "COPYRIGHT": {"in_installer": "_BOINCDepends_COPYRIGHT", "sha256": "d02005441f123ee51cda7225ffb7f7c59ab640e07eba8964b117ae15f19022fc"}
+  }
+}

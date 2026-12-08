@@ -1,0 +1,6 @@
+[submodule "node/vendor/randomx"]
+	path = node/vendor/randomx
+	url = https://github.com/tevador/RandomX
+[submodule "node/vendor/mldsa-native"]
+	path = node/vendor/mldsa-native
+	url = https://github.com/pq-code-package/mldsa-native

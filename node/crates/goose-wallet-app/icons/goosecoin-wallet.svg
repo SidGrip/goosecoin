@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Goose3 wallet</title>
+  <!-- The app icon: the goose (head and neck, half-closed eye) on a deep mint tile, in "The Foreman" look
+       of ui/art.js. Colours are the app palette (ui/app.css, ui/art.js): mint-d, ink, white, shade, beak.
+       The dark tile is for contrast: the white goose is 4.7 to 1 against it (1.9 to 1 on the light mint),
+       which is what a 16 px icon needs.
+       This file is the master. node/tools/make_icons.py makes every PNG, the .ico and the .rgba files from
+       it; after a change here, run it and commit what it writes. Shapes are few and bold on purpose: at
+       16 px one pixel is 32 units of this drawing. -->
+  <defs>
+    <clipPath id="tile"><rect width="512" height="512" rx="116"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="#2F7F6C"/>
+  <g clip-path="url(#tile)" stroke-linejoin="round" stroke-linecap="round">
+    <!-- head feathers -->
+    <path d="M80 206L44 104L120 146L136 44L200 118L252 66L250 160Z" fill="#FFFDF7" stroke="#2B2A3A" stroke-width="24"/>
+    <!-- head and neck: white, the shade under the head, then the outline -->
+    <path d="M96 560C90 480 92 420 72 330C50 250 88 112 188 112C264 112 312 172 312 236C312 300 274 340 250 356C232 372 246 470 262 560Z" fill="#FFFDF7"/>
+    <path d="M250 356C224 380 178 384 136 362C164 430 196 490 204 560L262 560C246 470 232 372 250 356Z" fill="#DDD3C4"/>
+    <path d="M96 560C90 480 92 420 72 330C50 250 88 112 188 112C264 112 312 172 312 236C312 300 274 340 250 356C232 372 246 470 262 560Z" fill="none" stroke="#2B2A3A" stroke-width="28"/>
+    <!-- beak: top half, darker lower half, outline, mouth -->
+    <path d="M300 188L464 268L456 294L284 326L274 262Z" fill="#F08A24"/>
+    <path d="M280 276L456 288L284 326Z" fill="#D96B12"/>
+    <path d="M300 188L464 268L456 294L284 326" fill="none" stroke="#2B2A3A" stroke-width="21"/>
+    <path d="M292 276L434 285" fill="none" stroke="#2B2A3A" stroke-width="11"/>
+    <!-- the eye: half a pupil under a heavy lid -->
+    <path d="M146 190A42 42 0 0 0 226 214Z" fill="#2B2A3A"/>
+    <path d="M132 184L240 217" fill="none" stroke="#2B2A3A" stroke-width="22"/>
+  </g>
+</svg>

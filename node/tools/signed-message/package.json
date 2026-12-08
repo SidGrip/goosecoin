@@ -1,0 +1,10 @@
+{
+  "name": "goosecoin-signed-message",
+  "private": true,
+  "type": "module",
+  "description": "Checks a GOOSECOIN signed message in JavaScript (what a Discord bot would use). Format: node/docs/SIGNED-MESSAGES.md",
+  "dependencies": {
+    "@noble/hashes": "2.0.1",
+    "@noble/post-quantum": "0.5.2"
+  }
+}

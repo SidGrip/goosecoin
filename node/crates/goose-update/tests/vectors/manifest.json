@@ -1,0 +1,20 @@
+{
+ "chains": {},
+ "packages": {
+  "goosecoin-wallet-linux-x86_64": {
+   "file": "goosecoin-wallet-linux-x86_64",
+   "sha256": "5cb575194d67901b2eb4784fa6addba1664250bd34903f03fcf9ce948d2d55fa",
+   "size": 43,
+   "url": "https://github.com/4gary/goose3/releases/download/goosecoin-wallet-1.0.2/goosecoin-wallet-linux-x86_64"
+  },
+  "goosecoin-wallet-windows-x86_64": {
+   "file": "goosecoin-wallet-windows-x86_64",
+   "sha256": "9be7fed741cca17f36629b8327b7ecb16c7dfb8c39f4b997c103c2c6fd5cb42c",
+   "size": 45,
+   "url": "https://github.com/4gary/goose3/releases/download/goosecoin-wallet-1.0.2/goosecoin-wallet-windows-x86_64"
+  }
+ },
+ "published": "2026-12-02T00:00:00Z",
+ "tag": "goosecoin-wallet-1.0.2",
+ "version": "1.0.2"
+}
