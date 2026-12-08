@@ -676,6 +676,9 @@ impl Pool {
         if !self.ready(core) {
             return Ok(()); // PW-4: nothing new while the node is not in step
         }
+        if core.not_yet(now) {
+            return Ok(()); // 07 §3: no new work before the clock reaches the tip's time
+        }
         if let Some(t) = self.tpls.last() {
             // a clock that went back does not rebuild at every call (review of 2026-12-02)
             if now.abs_diff(t.built) < self.lim.template_seconds {
@@ -736,6 +739,19 @@ impl Pool {
         h
     }
 
+    /// Who a live session belongs to, and whether that address has handed in an accepted share in any of its
+    /// live sessions: what the report desk asks of a sender (a report needs a session; one that has done work
+    /// counts for more).
+    pub fn who_is(&mut self, session: &str, now: u64) -> Option<(Addr, bool)> {
+        let sid = self.live(session, now)?;
+        let addr = self.sessions.get(&sid)?.addr;
+        let proven = self
+            .by_addr
+            .get(&addr)
+            .is_some_and(|ids| ids.iter().any(|i| self.sessions.get(i).is_some_and(|s| s.shares > 0)));
+        Some((addr, proven))
+    }
+
     // ------------------------------------------------------------------ work (PW)
     pub fn work(&mut self, core: &mut Core, session: &str, now: u64, heard: bool) -> PR<Work> {
         self.heard = heard;
@@ -748,6 +764,10 @@ impl Pool {
             s.xn
         };
         self.refresh(core, now)?;
+        if self.ready(core) && core.not_yet(now) {
+            // 07 §3: plain "not yet", the same word as not ready (a member retries on it)
+            return no("not_ready", "not yet: the clock has not reached the time of the last block");
+        }
         if !self.ready(core) || self.tpls.is_empty() {
             return no("not_ready", "the node is not in step with the chain"); // PW-4
         }
