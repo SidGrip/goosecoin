@@ -1,9 +1,9 @@
 //! The wallet's own updates (g's release key hardening, card 08:46 UTC 12-02), with the rules of
-//! [`goose_update`]: every release must be in the public release log, an automatic install waits 20 minutes
-//! from when this wallet first saw it (the person can click "Update now"), and what is installed is
-//! exactly the signed file. The new program is put in place, and the wallet restarts into it once it is
-//! idle: no send on its way, and not a password wallet that is open (a restart would lock it). Mining and
-//! science carry on as they were; science that was off stays off (crate::backend, `restart.json`).
+//! [`goose_update`]: every release must be in the public release log, an automatic install waits (20 minutes
+//! on the test network, a day on mainnet) from when this wallet first saw it (the person can click "Update
+//! now"), and what is installed is exactly the signed file. The new program is put in place, and the wallet
+//! restarts into it once it is idle: no send on its way, and not a password wallet that is open (a restart
+//! would lock it). Mining and science carry on as they were; science that was off stays off (crate::backend, `restart.json`).
 //!
 //! Only release builds update themselves (built with `GOOSE_UPDATES=on`). A build from source makes no
 //! update request at all. Requests go through the proxy setting like everything else (docs/RELEASES.md).
@@ -14,14 +14,16 @@ use std::sync::{Arc, Mutex};
 
 use goose_node::net::client::fetch_bytes;
 use goose_node::net::limits::NetLimits;
-use goose_update::{official, Checkpoint, Decision, Installed, Key, Log, Seen, Version};
+use goose_update::{official, Checkpoint, Decision, Installed, Key, Launch, Log, Seen, Version};
 use serde_json::{json, Value};
 
-/// How often the wallet looks at the log (and the first look, this long after start). With the 20-minute wait,
-/// a published release is installed within the hour: the log append and GitHub's 5-minute cache (about 10
-/// minutes), one look to see it, the wait, one more look to install it.
-pub const CHECK_SECONDS: u64 = 10 * 60;
+/// The first look at the log, this long after start. After it the wallet looks every
+/// [`official::check_seconds`]: on the test network every 10 minutes, so with its 20-minute wait a published
+/// release is installed within the hour (the log append and GitHub's 5-minute cache, about 10 minutes, one
+/// look to see it, the wait, one more look to install it); on mainnet every hour, inside a day's wait.
 pub const FIRST_CHECK_SECONDS: u64 = 120;
+/// A new program counts as healthy after running this long (see [`goose_update::Launch`]).
+pub const HEALTHY_AFTER_SECONDS: u64 = 60;
 /// "Check now" at most this often.
 pub const MANUAL_GAP_SECONDS: u64 = 60;
 
@@ -44,6 +46,11 @@ pub struct Sources {
     pub package: Option<String>,
     /// The log as this build knew it ([`official::CHECKPOINT`]).
     pub checkpoint: Option<Checkpoint>,
+    /// How long an automatic install waits after this wallet first saw a release
+    /// ([`official::auto_install_seconds`]: 20 minutes on the test network, a day on mainnet).
+    pub auto_install_seconds: u64,
+    /// How often the wallet looks at the log ([`official::check_seconds`]).
+    pub check_seconds: u64,
     /// Tests only: plain http to this computer. Otherwise every request (redirects too) is https to
     /// github.com or *.githubusercontent.com.
     pub local_test: bool,
@@ -60,6 +67,8 @@ impl Sources {
             manifest: official::MANIFEST.into(),
             package: goose_update::platform_package().map(str::to_string),
             checkpoint: official::checkpoint(),
+            auto_install_seconds: official::auto_install_seconds(),
+            check_seconds: official::check_seconds(),
             local_test: false,
         }
     }
@@ -93,6 +102,18 @@ pub struct Updater {
     installed: Mutex<Option<Version>>,
     /// When this run started (ms): a check after an install counts only for a run started after it.
     started_ms: u64,
+    /// The old program was put back at this start (the new one would not start): restart into it.
+    rolled_back: AtomicBool,
+    /// This run was marked healthy already.
+    healthy: AtomicBool,
+}
+
+const LAUNCH_FILE: &str = "launch.json";
+
+fn read_launch(dir: &std::path::Path) -> Launch {
+    std::fs::read(dir.join(LAUNCH_FILE))
+        .map(|b| Launch::from_bytes(&b))
+        .unwrap_or_default()
 }
 
 /// A lock that a panic elsewhere never poisons for good (as backend.rs does).
@@ -184,20 +205,59 @@ pub fn get(url: &str, max: usize, local_test: bool) -> Result<Vec<u8>, String> {
 
 impl Updater {
     pub fn new(dir: PathBuf, src: Sources, exe: Option<PathBuf>, current: &str, on: bool) -> Arc<Updater> {
+        Self::with_launch(dir, src, exe, current, on, true)
+    }
+
+    /// [`Updater::new`]; `count_start` false for a look (`--check`), which is no start of the program.
+    pub fn with_launch(
+        dir: PathBuf,
+        src: Sources,
+        exe: Option<PathBuf>,
+        current: &str,
+        on: bool,
+        count_start: bool,
+    ) -> Arc<Updater> {
         let current = Version::parse(current).unwrap_or(Version(0, 0, 0));
         // a build without a real version number (0.0.0) never updates itself, nor does one built without
         // GOOSE_UPDATES=on (a plain `cargo build`)
         let on = on && src.package.is_some() && exe.is_some() && current != Version(0, 0, 0);
+        let mut rolled_back = false;
+        let mut note = String::new();
         if on {
             if let Some(e) = &exe {
                 goose_update::clean_old(e);
+                // an installed version that never ran well, start after start: the old program goes back
+                let mut l = read_launch(&dir);
+                if count_start && l.start(current) {
+                    match goose_update::put_back(e) {
+                        Ok(()) => {
+                            l.refuse(current);
+                            rolled_back = true;
+                            note = format!("Version {current} would not run well on this computer, so the wallet put the previous version back. It will not install {current} again.");
+                        }
+                        Err(why) => note = format!("Version {current} would not run well and the previous version could not be put back ({why}). Download the wallet from the release page."),
+                    }
+                }
+                if count_start {
+                    let _ = goose_update::save(&dir.join(LAUNCH_FILE), &l.to_bytes());
+                }
             }
         }
         let note = if on {
-            ""
+            note
         } else {
             "This build does not update itself: a new version is a download from the project's release page."
+                .to_string()
         };
+        // off the test network a day's wait and an hourly look, whoever made these Sources (issue 193)
+        let mut src = src;
+        if !src.local_test && !official::is_test_network() {
+            src.auto_install_seconds = src
+                .auto_install_seconds
+                .max(goose_update::MAINNET_MIN_AUTO_INSTALL_SECONDS);
+            src.check_seconds = src.check_seconds.min(goose_update::MAINNET_MAX_CHECK_SECONDS);
+        }
+        let check_seconds = src.check_seconds;
         Arc::new(Updater {
             dir,
             src,
@@ -208,19 +268,36 @@ impl Updater {
                 state: if on { "not checked yet" } else { "off" },
                 latest: None,
                 ready_at: None,
-                note: note.into(),
+                note,
                 checked_at: None,
                 withdrawn: false,
                 hand_ok: false,
             }),
             busy: AtomicBool::new(false),
             // the first look a little after start, not during it
-            last: AtomicU64::new(now().saturating_sub(CHECK_SECONDS) + FIRST_CHECK_SECONDS),
+            last: AtomicU64::new(now().saturating_sub(check_seconds) + FIRST_CHECK_SECONDS),
             changed: AtomicBool::new(false),
             by_hand: Mutex::new(None),
             installed: Mutex::new(None),
             started_ms: now_ms(),
+            rolled_back: AtomicBool::new(rolled_back),
+            healthy: AtomicBool::new(false),
         })
+    }
+
+    /// This program has run well: a start that comes after a crash loop no longer counts toward a roll back.
+    fn mark_healthy(&self) {
+        if self.on && !self.healthy.swap(true, Ordering::AcqRel) {
+            let mut l = read_launch(&self.dir);
+            if l.mark_healthy(self.current) {
+                let _ = goose_update::save(&self.dir.join(LAUNCH_FILE), &l.to_bytes());
+            }
+        }
+    }
+
+    /// The wallet quits of its own accord: that start was fine.
+    pub fn quit_ok(&self) {
+        self.mark_healthy();
     }
 
     /// `update.check`'s answer.
@@ -234,7 +311,7 @@ impl Updater {
     /// A new version was put in place by this run: the wallet restarts into it when it is idle
     /// ([`crate::backend::Backend::restart_due`]).
     pub fn restart_wanted(&self) -> bool {
-        self.on && lock(&self.installed).is_some()
+        self.on && (lock(&self.installed).is_some() || self.rolled_back.load(Ordering::Acquire))
     }
 
     /// The program this run started from, where an update is put: what a restart starts.
@@ -256,9 +333,12 @@ impl Updater {
         }
     }
 
-    /// From the backend's tick: a look at the log every 10 minutes, in the background.
+    /// From the backend's tick: a look at the log every [`Sources::check_seconds`], in the background.
     pub fn tick(self: &Arc<Self>) {
-        if self.on && now() >= self.last.load(Ordering::Acquire) + CHECK_SECONDS {
+        if now_ms() >= self.started_ms + HEALTHY_AFTER_SECONDS * 1000 {
+            self.mark_healthy();
+        }
+        if self.on && now() >= self.last.load(Ordering::Acquire) + self.src.check_seconds {
             self.start(false);
         }
     }
@@ -271,7 +351,7 @@ impl Updater {
         self.status()
     }
 
-    /// `update.now`: the person clicked "Update now": install the newest release without the 20-minute wait.
+    /// `update.now`: the person clicked "Update now": install the newest release without the wait.
     pub fn install_now(self: &Arc<Self>) -> Result<Value, String> {
         if !self.on {
             return Err(lock(&self.st).note.clone());
@@ -290,7 +370,9 @@ impl Updater {
             );
         }
         if latest.is_some() && latest == lock(&self.installed).map(|v| v.to_string()) {
-            return Err("that version is already installed: the wallet restarts into it when no send is on its way".into());
+            return Err(
+                "that version is already installed: the wallet restarts into it when no send is on its way".into(),
+            );
         }
         match latest {
             Some(v) => *lock(&self.by_hand) = Some(v),
@@ -319,6 +401,22 @@ impl Updater {
             });
             me.busy.store(false, Ordering::Release);
         });
+    }
+
+    /// A release put in place this run, but withdrawn in the log before the restart: the old program goes back
+    /// and the wallet does not restart into the withdrawn one (the old program is still the one running).
+    fn undo_if_withdrawn(&self, log: &Log, seen: &mut Seen) {
+        let (Some(v), Some(exe)) = (*lock(&self.installed), &self.exe) else {
+            return;
+        };
+        if log.withdrawn(v).is_none() || goose_update::put_back(exe).is_err() {
+            return;
+        }
+        *lock(&self.installed) = None;
+        seen.installed = None;
+        let mut l = read_launch(&self.dir);
+        l.refuse(v);
+        let _ = goose_update::save(&self.dir.join(LAUNCH_FILE), &l.to_bytes());
     }
 
     /// One look at the log, and an install when the rules say so. Runs on its own thread.
@@ -351,6 +449,7 @@ impl Updater {
             Err(e) => return Err(("failed", format!("cannot read {}: {e}", file.display()))),
         };
         seen.take_in(&log, t, self.src.checkpoint.as_ref()).map_err(refused)?;
+        self.undo_if_withdrawn(&log, &mut seen);
         // the first look after an install: the program now running must be the version put in place (not
         // in the run that installed it, which keeps running the old program)
         let program = self.exe.as_ref().map(|e| e.display().to_string()).unwrap_or_default();
@@ -369,7 +468,7 @@ impl Updater {
         save(&seen).map_err(|e| ("failed", e))?;
         let withdrawn = log.withdrawn(self.current).is_some();
         let wanted = if by_hand { lock(&self.by_hand).take() } else { None };
-        let d = goose_update::decide(&log, &seen, self.current, t, by_hand);
+        let d = goose_update::decide_after(&log, &seen, self.current, t, by_hand, self.src.auto_install_seconds);
         let named = match &d {
             Decision::UpToDate => None,
             Decision::Waiting { release, .. } | Decision::Install { release, .. } => Some(release.version),
@@ -381,6 +480,12 @@ impl Updater {
                     "Version {x} was installed, but the program that started next says it is version {}: that release does not hold the program it names. The wallet will not install {x} again and waits for a newer version.",
                     self.current
                 ),
+            ));
+        }
+        if let Some(x) = named.filter(|x| read_launch(&self.dir).refused.contains(x)) {
+            return Err((
+                "refused",
+                format!("Version {x} would not run well on this computer and was put back. The wallet will not install {x} again and waits for a newer version."),
             ));
         }
         let release = match d {
@@ -408,7 +513,10 @@ impl Updater {
             } => {
                 let v = release.version.to_string();
                 let note = if hand_ok {
-                    format!("Version {v} is in the public release log. It installs by itself 20 minutes after this wallet first saw it, or now if you click Update now.")
+                    format!(
+                        "Version {v} is in the public release log. It installs by itself {} after this wallet first saw it, or now if you click Update now.",
+                        goose_update::wait_words(self.src.auto_install_seconds)
+                    )
                 } else {
                     format!("Version {v} is signed by a new release key. After a key move every wallet waits a week before installing, so people have time to check the move was real.")
                 };
@@ -465,6 +573,9 @@ impl Updater {
         goose_update::check_package(&bytes, &p).map_err(refused)?;
         goose_update::install(exe, &bytes).map_err(&fail)?;
         *lock(&self.installed) = Some(release.version);
+        let mut l = read_launch(&self.dir);
+        l.installed(release.version);
+        let _ = goose_update::save(&self.dir.join(LAUNCH_FILE), &l.to_bytes());
         // checked at the next start's first look; a failed write only loses that check
         seen.installed = Some(Installed {
             version: release.version,

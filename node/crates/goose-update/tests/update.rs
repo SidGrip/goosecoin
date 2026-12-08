@@ -2,8 +2,8 @@
 //! rewritten by `python3 -I node/tools/test_release_log.py --write-vectors <dir>`), so the Python signer
 //! and the Rust check agree byte for byte; then every way a log or a download can be wrong.
 
-use goose_update::*;
 use goose_ffi::mldsa44;
+use goose_update::*;
 use serde_json::{json, Value};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors");
@@ -396,20 +396,58 @@ fn install_swaps_the_program_whole() {
     std::fs::write(&exe, b"old program").unwrap();
     install(&exe, b"new program").unwrap();
     assert_eq!(std::fs::read(&exe).unwrap(), b"new program");
-    // nothing but (on Windows) the old program, which the next start removes
+    // nothing but the program it replaced, kept beside it as the way back
     let left: Vec<String> = beside(&exe)
         .into_iter()
-        .filter(|n| n != "goosecoin-wallet.old")
+        .filter(|n| n != "goosecoin-wallet.prev")
         .collect();
     assert!(left.is_empty(), "{left:?}");
+    assert_eq!(
+        std::fs::read(exe.with_file_name("goosecoin-wallet.prev")).unwrap(),
+        b"old program"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o100 != 0);
     }
+    // the next start keeps the way back; put_back uses it, once
+    clean_old(&exe);
+    assert_eq!(beside(&exe), ["goosecoin-wallet.prev"]);
+    put_back(&exe).unwrap();
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old program");
     clean_old(&exe);
     assert!(beside(&exe).is_empty(), "{:?}", beside(&exe));
+    assert!(put_back(&exe).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_program_that_never_runs_well_is_put_back_after_its_tries() {
+    let v = |p| Version(1, 0, p);
+    let mut l = Launch::default();
+    l.installed(v(1));
+    // the old program's own starts, and a newer version's, never count
+    assert!(!l.start(v(0)) && !l.start(v(2)));
+    for _ in 0..MAX_START_TRIES {
+        assert!(!l.start(v(1)));
+    }
+    assert!(l.start(v(1)), "the next start puts the old program back");
+    l.refuse(v(1));
+    assert!(l.refused.contains(&v(1)) && !l.start(v(1)));
+    // a minute of good running ends the count for good
+    let mut l = Launch::default();
+    l.installed(v(1));
+    assert!(!l.start(v(1)) && l.mark_healthy(v(1)) && !l.mark_healthy(v(1)));
+    for _ in 0..10 {
+        assert!(!l.start(v(1)));
+    }
+    // the file round-trips, and nonsense in it is a fresh start, never a refusal
+    let mut l = Launch::default();
+    l.installed(v(3));
+    l.refuse(v(2));
+    assert_eq!(Launch::from_bytes(&l.to_bytes()), l);
+    assert_eq!(Launch::from_bytes(b"{nonsense"), Launch::default());
 }
 
 /// Appends signed lines, filling in log, n, prev and (when missing) time.
@@ -596,7 +634,7 @@ fn a_link_left_beside_the_program_is_never_followed() {
     assert!(!std::fs::symlink_metadata(&exe).unwrap().file_type().is_symlink());
     // the start after it takes the link away (the link only, never what it points at)
     clean_old(&exe);
-    assert!(beside(&exe).is_empty(), "{:?}", beside(&exe));
+    assert_eq!(beside(&exe), ["goosecoin-wallet.prev"], "only the way back is left");
     assert_eq!(std::fs::read(&victim).unwrap(), b"something precious");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -621,7 +659,10 @@ fn a_second_wallet_never_touches_the_first_one_s_download() {
     assert!(young.exists());
     assert!(!legacy.exists());
     // nothing of its own is left behind by a probe or an install
-    assert_eq!(beside(&exe), ["goosecoin-wallet.new-0123456789abcdef"]);
+    assert_eq!(
+        beside(&exe),
+        ["goosecoin-wallet.new-0123456789abcdef", "goosecoin-wallet.prev"]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -741,4 +782,94 @@ fn a_move_back_to_an_earlier_key_waits_its_own_week() {
         }
         d => panic!("{d:?}"),
     }
+}
+
+#[test]
+fn the_test_network_waits_20_minutes_and_looks_every_10() {
+    // goose3's own settings are the test network's (maintainer, 12-04); in a mainnet build this checks nothing
+    if official::LOG_URL.contains("/4gary/goose3/") {
+        assert!(official::is_test_network());
+        assert_eq!(official::auto_install_seconds(), 20 * 60);
+        assert_eq!(official::check_seconds(), 10 * 60);
+    }
+    assert_eq!(
+        official::auto_install_seconds(),
+        DELAY_SECONDS.max(if official::is_test_network() { 0 } else { 86_400 })
+    );
+}
+
+#[test]
+#[allow(clippy::assertions_on_constants)] // the settings are constants: this checks what a fork set them to
+fn mainnet_waits_a_day() {
+    // issue 193: a build with any other release key or log is a mainnet one. Its settings must say a day and
+    // an hourly look (so the screen and the docs say what it does), and the wallet never waits less anyway.
+    if !official::is_test_network() {
+        assert!(
+            official::AUTO_INSTALL_SECONDS >= MAINNET_MIN_AUTO_INSTALL_SECONDS,
+            "mainnet waits at least a day (issue 193)"
+        );
+        assert!(
+            official::CHECK_SECONDS <= MAINNET_MAX_CHECK_SECONDS,
+            "mainnet looks at the log at least every hour"
+        );
+    }
+    assert!(official::auto_install_seconds() >= official::AUTO_INSTALL_SECONDS);
+    assert!(official::check_seconds() <= official::CHECK_SECONDS);
+    assert_eq!(MAINNET_MIN_AUTO_INSTALL_SECONDS, 86_400);
+    assert_eq!(MAINNET_MAX_CHECK_SECONDS, 3_600);
+}
+
+#[test]
+fn a_day_s_wait_holds_until_the_day_is_over_and_a_withdraw_in_it_wins() {
+    const DAY: u64 = 86_400;
+    let log = first_lines(2); // 1.0.0 and 1.0.1
+    let mut seen = Seen::default();
+    let t0 = 2_000_000_000u64;
+    seen.record(&log, t0);
+    // 20 minutes, an hour, a second short of the day: still waiting, ready a day after the first sighting
+    for t in [t0 + 20 * 60, t0 + 3_600, t0 + DAY - 1] {
+        match decide_after(&log, &seen, v("1.0.0"), t, false, DAY) {
+            Decision::Waiting { ready_at, hand_ok, .. } => {
+                assert_eq!(ready_at, t0 + DAY);
+                assert!(hand_ok, "Update now still works during the day");
+            }
+            d => panic!("{d:?}"),
+        }
+    }
+    assert!(matches!(
+        decide_after(&log, &seen, v("1.0.0"), t0 + 20 * 60, true, DAY),
+        Decision::Install { by_hand: true, .. }
+    ));
+    assert!(matches!(
+        decide_after(&log, &seen, v("1.0.0"), t0 + DAY, false, DAY),
+        Decision::Install { by_hand: false, .. }
+    ));
+    // a withdraw line written hours into the day: nothing installs, by itself or by hand
+    let three = {
+        let text = String::from_utf8(file("good.log")).unwrap();
+        let t: String = text.lines().take(3).map(|l| format!("{l}\n")).collect();
+        Log::parse(t.as_bytes(), &keys().0, None, "goosecoin-wallet").unwrap()
+    };
+    seen.record(&three, t0 + 6 * 3_600);
+    assert_eq!(
+        decide_after(&three, &seen, v("1.0.0"), t0 + DAY, false, DAY),
+        Decision::UpToDate
+    );
+    assert_eq!(
+        decide_after(&three, &seen, v("1.0.0"), t0 + DAY, true, DAY),
+        Decision::UpToDate
+    );
+}
+
+#[test]
+fn waits_in_plain_words() {
+    assert_eq!(wait_words(20 * 60), "20 minutes");
+    assert_eq!(wait_words(60), "a minute");
+    assert_eq!(wait_words(90), "2 minutes");
+    assert_eq!(wait_words(0), "a minute");
+    assert_eq!(wait_words(3_600), "an hour");
+    assert_eq!(wait_words(2 * 3_600), "2 hours");
+    assert_eq!(wait_words(86_400), "a day");
+    assert_eq!(wait_words(2 * 86_400), "2 days");
+    assert_eq!(wait_words(86_400 + 3_600), "25 hours");
 }
