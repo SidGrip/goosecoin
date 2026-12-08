@@ -7,7 +7,6 @@ import threading
 import time
 import urllib.request
 from email.utils import parsedate_to_datetime
-from http.server import BaseHTTPRequestHandler
 
 from goose3 import crypto, get_params
 from goose3.codec import _frame_snapshot, _Reader
@@ -100,9 +99,14 @@ class Prop:
     pass
 
 
-def _get(url, timeout=10, limit=wire.MAX_TABLES_FILE):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return wire.read_capped(r, limit), r.headers
+def _get(url, timeout=10, limit=wire.MAX_TABLES_FILE, deadline=wire.TABLES_DEADLINE):
+    """A GET of one of Kessler's files: status 200 only (a redirect is an error), at most limit bytes,
+    and the whole download within deadline seconds."""
+    end = time.monotonic() + deadline
+    with wire.NO_REDIRECT.open(url, timeout=timeout) as r:
+        if r.status != 200:
+            raise IOError("%s answered %d" % (url, r.status))
+        return wire.read_capped(r, limit, end), r.headers
 
 
 def _lm(headers):
@@ -209,7 +213,8 @@ class Fetcher:
         if ut > now + k["future_limit"]:
             return
         try:
-            ub, uh = _get(base + "/stats/user.gz", timeout=30, limit=wire.MAX_USER_GZ)
+            ub, uh = _get(base + "/stats/user.gz", timeout=30, limit=wire.MAX_USER_GZ,
+                          deadline=wire.USER_GZ_DEADLINE)
             ulm = _lm(uh)
             if ulm < tlm:
                 return                    # the files are still being written
@@ -326,7 +331,8 @@ class Fetcher:
         host, port = self.conf["listen"].rsplit(":", 1)
         global FET
         FET = self
-        srv = wire.BoundedThreadingHTTPServer((host, int(port)), Handler)
+        srv = wire.BoundedThreadingHTTPServer((host, int(port)), Handler,
+                                              max_per_address=wire.per_address_cap(self.conf))
         srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         threading.Thread(target=self.store.worker, args=(self.stop,), daemon=True).start()
@@ -763,9 +769,8 @@ class Fetcher:
 FET = None
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(wire.DeadlineHandler):
     protocol_version = "HTTP/1.1"
-    timeout = wire.READ_TIMEOUT
 
     def log_message(self, *a):
         pass
@@ -778,10 +783,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _body(self, limit):
-        n = wire.content_length(self.headers.get("Content-Length"), limit)
-        return self.rfile.read(n) if n else b""
-
     def do_GET(self):
         if self.path.split("?")[0] == "/status":
             return self._send(200, FET.status())
@@ -790,10 +791,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         try:
-            raw = self._body(wire.body_limit(path))
+            n = wire.content_length(self.headers.get("Content-Length"),
+                                    wire.body_limit(path, self.headers.get("X-Goose-From"), FET.peers))
         except Exception:
             self.close_connection = True
             return self._send(413, {"error": "body missing its length or too large"})
+        raw = self.read_body(n)
         try:
             obj = json.loads(raw or b"{}")
         except Exception:
