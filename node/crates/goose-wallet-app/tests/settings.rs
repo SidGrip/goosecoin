@@ -389,6 +389,57 @@ fn mini_on(dir: &std::path::Path, boinc: &FakeBoinc) -> std::sync::Arc<Backend> 
 
 #[cfg(unix)]
 #[test]
+fn science_on_means_mining_on_and_it_cannot_be_stopped_until_science_is_off_or_paused() {
+    let dir = std::env::temp_dir().join(format!("goose-app-sci-cpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let boinc = fake_boinc("scicpu");
+    let b = full(&dir);
+    b.set_science_boinccmd(boinc.exe.clone());
+    assert_eq!(
+        b.call("wallet.create", &json!({"password": null, "passphrase": null}))["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(b.call("mining.status", &json!({}))["on"], Value::Bool(false));
+    let s = b.call("science.set", &json!({"gpu": "on"}));
+    assert_eq!(s["gpu"], "on", "{s}");
+    assert!(s["mining_note"].is_string(), "{s}");
+    let m = b.call("mining.status", &json!({}));
+    assert_eq!((m["on"].clone(), m["threads"].as_u64().unwrap() >= 1), (Value::Bool(true), true), "{m}");
+    // mining cannot be stopped while science is on
+    assert_ne!(b.call("mining.set", &json!({"on": false}))["ok"], Value::Bool(true));
+    assert_eq!(b.call("mining.status", &json!({}))["on"], Value::Bool(true));
+    // a pause gives the person the stop back
+    b.call("science.set", &json!({"pause_hours": 1}));
+    b.call("mining.set", &json!({"on": false}));
+    assert_eq!(b.call("mining.status", &json!({}))["on"], Value::Bool(false));
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn with_science_on_and_mining_that_could_not_start_the_thread_dial_still_works() {
+    let dir = std::env::temp_dir().join(format!("goose-app-sci-cpu-dial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let boinc = fake_boinc("scicpudial");
+    let b = mini_on(&dir, &boinc);
+    assert_eq!(
+        b.call("wallet.create", &json!({"password": null, "passphrase": null}))["ok"],
+        Value::Bool(true)
+    );
+    // the pool does not answer, so mining cannot start when science goes on
+    let s = b.call("science.set", &json!({"gpu": "on"}));
+    assert_eq!(s["gpu"], "on", "{s}");
+    assert_eq!(b.call("mining.status", &json!({}))["on"], Value::Bool(false));
+    // the dial sends on=false with mining off: not a stop, so it is taken and the threads are kept
+    let m = b.call("mining.set", &json!({"on": false, "threads": 2}));
+    assert_eq!((m["on"].clone(), m["threads"].clone()), (Value::Bool(false), json!(2)), "{m}");
+    b.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_stop_in_boinc_manager_is_never_undone_by_the_wallet() {
     let dir = std::env::temp_dir().join(format!("goose-app-held-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
