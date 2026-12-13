@@ -25,6 +25,15 @@ fn every_tab_has_the_bug_button() {
 }
 
 #[test]
+fn science_workers_show_their_kessler_name_as_text() {
+    // issue 95: the pool's public names are text from another site; both lists escape them
+    const POOL: &str = include_str!("../ui/pool.js");
+    assert!(APP.contains("<span class=\"sx-gl-n\">${esc(r.name)}</span>"));
+    assert!(POOL.contains("<b class=\"gwn\">${x.esc(w.name)}</b>"));
+    assert!(APP.contains("<span>On team</span>") && APP.contains("<span>Total</span>"));
+}
+
+#[test]
 fn the_rail_tag_says_node_only_and_home_offers_a_waiting_update() {
     // g, 12-12: no LIGHT tag; a wallet that runs its own node says NODE
     assert!(APP.contains("const edLabel = () => mini() ? '' : 'NODE'"));
