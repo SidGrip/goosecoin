@@ -20,7 +20,7 @@
 //!   for why that is correct). Without `setpriv` the wallet has no client of its own on Linux, because it could
 //!   not promise that, and `Bundle::find` says "none" (the BOINC already on the PC is then driven as before).
 //!
-//! - The wallet talks to it over its control port (BOINC's GUI RPC on 127.0.0.1:31428, mainnet 31429) with a password the
+//! - The wallet talks to it over its control port (BOINC's GUI RPC on 127.0.0.1:31428, mainnet 31429, +10 inside WSL) with a password the
 //!   wallet makes itself, fresh before every start, and writes into the client's own folder for the client to
 //!   load. The wallet never reads a BOINC password file (its own or any other BOINC's): it already holds the
 //!   one it wrote, in memory only. So a BOINC installed on the PC, or one left over in `C:\ProgramData\BOINC`
@@ -40,6 +40,12 @@ pub const PORT: u16 = 31428;
 /// at every start (`--gui_rpc_port`) and saved nowhere, so an existing install simply uses it from its next start.
 pub const MAIN_PORT: u16 = 31429;
 
+/// How far a Linux wallet inside WSL moves its client's port (#107). WSL's localhost forwarding puts a port opened
+/// in a distro on Windows' 127.0.0.1 too, where a Windows wallet of the same network has its own client on the
+/// network's port: the WSL one takes the network's port + 10 (31438, mainnet 31439), so the two never meet. Like the
+/// port itself it is given at every start and saved nowhere.
+pub const WSL_SHIFT: u16 = 10;
+
 /// The bundled client's control port for a network (the same split as `science_root`).
 pub fn port_for(net: &str) -> u16 {
     if net.starts_with("goosecoin-main") {
@@ -47,6 +53,26 @@ pub fn port_for(net: &str) -> u16 {
     } else {
         PORT
     }
+}
+
+/// The port the client gets on this PC: `port_for` the network, moved by `WSL_SHIFT` inside WSL.
+pub fn port_here(net: &str, wsl: bool) -> u16 {
+    port_for(net) + if wsl { WSL_SHIFT } else { 0 }
+}
+
+/// This Linux runs inside WSL: any one of WSL's markers is enough, because each can be missing alone (no
+/// `WSL_DISTRO_NAME` under sudo or a service; no interop entry when interop is off): the variable WSL sets in every
+/// distro, its interop entry, or a kernel release that names Microsoft (WSL's kernels do, e.g. "6.6.87.2-microsoft-standard-WSL2").
+pub fn wsl_markers(distro_var: Option<&str>, interop: bool, osrelease: &str) -> bool {
+    distro_var.is_some_and(|v| !v.trim().is_empty()) || interop || osrelease.to_ascii_lowercase().contains("microsoft")
+}
+
+#[cfg(target_os = "linux")]
+fn in_wsl() -> bool {
+    let var = std::env::var("WSL_DISTRO_NAME").ok();
+    let interop = ["/proc/sys/fs/binfmt_misc/WSLInterop", "/proc/sys/fs/binfmt_misc/WSLInterop-late"].iter().any(|p| Path::new(p).exists());
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    wsl_markers(var.as_deref(), interop, &release)
 }
 
 /// SHA-256 of the pinned official BOINC 8.2.11 files; the same numbers as `node/tools/boinc-pins.json`
@@ -280,7 +306,7 @@ impl Bundle {
         // run (and check) the real files, not links to them: nothing in between can be swapped after the check
         let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
         let (guard, boinc) = (real(guard), real(boinc));
-        Some(Bundle { boinc, boinccmd, data: data_dir(net)?, check: true, guard: Some(guard), port: port_for(net) })
+        Some(Bundle { boinc, boinccmd, data: data_dir(net)?, check: true, guard: Some(guard), port: port_here(net, in_wsl()) })
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -918,6 +944,28 @@ mod tests {
         for p in [PORT, MAIN_PORT] {
             assert!(p != 31416 && p != 31418);
         }
+    }
+
+    #[test]
+    fn a_wallet_in_wsl_gives_its_client_a_port_apart_from_the_windows_wallets() {
+        for net in ["goosecoin-3", "goosecoin-3-test", "goosecoin-main", "goosecoin-main-rehearsal"] {
+            assert_eq!(port_here(net, false), port_for(net), "outside WSL nothing changes");
+            assert_eq!(port_here(net, true), port_for(net) + WSL_SHIFT);
+        }
+        assert_eq!((port_here("goosecoin-3", true), port_here("goosecoin-main", true)), (31438, 31439));
+        // the four ports are all different, and none is BOINC's own or the goosecoin-2 wallet's
+        let all = [PORT, MAIN_PORT, port_here("goosecoin-3", true), port_here("goosecoin-main", true)];
+        for (i, a) in all.iter().enumerate() {
+            assert!(*a != 31416 && *a != 31418);
+            assert!(all[i + 1..].iter().all(|b| b != a));
+        }
+        // any one marker is enough; a plain Linux has none
+        assert!(wsl_markers(Some("Debian"), false, "6.1.0-28-amd64"));
+        assert!(wsl_markers(None, true, "6.1.0-28-amd64"));
+        assert!(wsl_markers(None, false, "6.6.87.2-microsoft-standard-WSL2\n"));
+        assert!(wsl_markers(None, false, "4.4.0-19041-Microsoft"));
+        assert!(!wsl_markers(None, false, "6.1.0-28-amd64"));
+        assert!(!wsl_markers(Some(" "), false, "6.8.0-49-generic"));
     }
 
     #[test]

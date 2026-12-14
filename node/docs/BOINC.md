@@ -74,7 +74,8 @@ its own folder and on its own port).
   its group nor anyone else can write, and checks that again before every start. Whoever can replace such a
   file is root already. A file that fails the check is not run, and the Science screen says so in words; the
   wallet then does not fall back to driving a BOINC the person runs.
-- **Same as Windows.** Own folder, port 31428 (mainnet 31429), a fresh 128-bit control password written as `gui_rpc_auth.cfg`
+- **Same as Windows.** Own folder, port 31428 (mainnet 31429; inside WSL 31438 and 31439, because WSL forwards a distro's
+  localhost ports to Windows, where a Windows wallet's client already has 31428 or 31429), a fresh 128-bit control password written as `gui_rpc_auth.cfg`
   (mode 0600, in a folder of mode 0700) and never read back, the same flags (`--suppress_net_info`,
   `--no_info_fetch`, the 15 GB disk cap and the GPU-only CPU guard from the settings the wallet writes), and
   the same rules: started only while science is on or paused (or for a Kessler sign-in or sign-out), stopped
@@ -99,7 +100,7 @@ its own folder and on its own port).
   "No usable GPUs found", with it the GPU is found). Native Linux is not touched.
 - **Test.** `cargo test -p goose-wallet-app --test distro_client -- --ignored --nocapture` runs the real client
   without a window: no client before science is on, one while it is on, gone within 10 seconds of switching
-  science off, of the wallet closing and of the wallet being killed. It needs the package and port 31428.
+  science off, of the wallet closing and of the wallet being killed. It needs the package and port 31428 (31438 inside WSL).
 
 ## Traffic and the proxy setting
 

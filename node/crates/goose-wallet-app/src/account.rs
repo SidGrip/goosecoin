@@ -12,7 +12,7 @@
 //! replaced only when the person typed the account's user ID. Every step can be done again: a crash at any
 //! point is put right by the next try.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,12 @@ pub fn key_from_account_file(path: &std::path::Path, missing: &str) -> Result<Ze
 /// `replaced`: set once an older code was replaced this run; a second replacement is refused, so two wallets on
 /// one account never take turns rewriting its name.
 pub fn auto_link(web: &dyn Web, key: &str, code: &str, want: u32, replaced: &AtomicBool) -> Result<u32, String> {
+    auto_link_while(web, key, code, want, replaced, &|| true)
+}
+
+/// [`auto_link`], but the name is changed only while `go()` holds (no sign-out came since the linking began, #106).
+fn auto_link_while(web: &dyn Web, key: &str, code: &str, want: u32, replaced: &AtomicBool, go: &dyn Fn() -> bool) -> Result<u32, String> {
+    let set_name = |new: &str| if go() { kessler::set_name(web, key, new) } else { Err("the wallet signed out of Kessler@Home".into()) };
     let info = kessler::account_info(web, key)?;
     if want != 0 && info.id != want {
         return Err(format!(
@@ -82,7 +88,7 @@ pub fn auto_link(web: &dyn Web, key: &str, code: &str, want: u32, replaced: &Ato
     match kessler::naming(&info.name, code) {
         kessler::Naming::Has => {}
         kessler::Naming::Leave(words) => return Err(words),
-        kessler::Naming::Add(new) => kessler::set_name(web, key, &new)?,
+        kessler::Naming::Add(new) => set_name(&new)?,
         kessler::Naming::Replace(_) if want == 0 => {
             return Err(format!(
                 "your Kessler@Home name holds another wallet's code. If it is an old one (a Goose3 test wallet's), \
@@ -98,7 +104,7 @@ pub fn auto_link(web: &dyn Web, key: &str, code: &str, want: u32, replaced: &Ato
                      want paid, then put {code} in place of the other code"
                 ));
             }
-            kessler::set_name(web, key, &new)?
+            set_name(&new)?
         }
     }
     Ok(info.id)
@@ -132,6 +138,10 @@ pub struct Account {
     linked_as: Mutex<Option<u32>>,
     /// Linking by itself replaced an older code in the name this run ([`auto_link`]).
     replaced: AtomicBool,
+    /// A sign-out job runs: a user ID found meanwhile is never handed to the backend (#106).
+    signing_out: AtomicBool,
+    /// Counts sign-outs: a linking that began before one keeps nothing it finds after it (#106).
+    outs: AtomicU64,
 }
 
 impl Account {
@@ -144,6 +154,8 @@ impl Account {
             found: Mutex::new(None),
             linked_as: Mutex::new(None),
             replaced: AtomicBool::new(false),
+            signing_out: AtomicBool::new(false),
+            outs: AtomicU64::new(0),
         })
     }
 
@@ -158,7 +170,8 @@ impl Account {
 
     /// The user ID a linking found since the last call (the backend turns it into the link request).
     pub fn take_found(&self) -> Option<u32> {
-        lock(&self.found).take()
+        let found = lock(&self.found).take();
+        found.filter(|_| !self.signing_out.load(Ordering::SeqCst))
     }
 
     /// The user ID whose name linking by itself last put this wallet's code in (or found it in), this run.
@@ -171,6 +184,13 @@ impl Account {
         *lock(&self.linked_as) = Some(id);
     }
 
+    /// After a sign-out: no user ID found by linking is waiting, and none is known to hold this wallet's code.
+    fn forget_link(&self) {
+        *lock(&self.found) = None;
+        *lock(&self.linked_as) = None;
+        lock(&self.state).link_note.clear();
+    }
+
     pub fn busy(&self) -> bool {
         self.linking.load(Ordering::SeqCst) || lock(&self.state).phase == "working"
     }
@@ -179,18 +199,26 @@ impl Account {
     /// is running. It reads the account key from the client's own account file, talks only to Kessler@Home,
     /// and never starts or holds the science client.
     pub fn begin_link(self: &Arc<Self>, watch: Arc<Mutex<Watch>>, code: String, want: u32) -> bool {
-        {
+        let outs = {
             let s = lock(&self.state);
             if s.phase == "working" || self.linking.swap(true, Ordering::SeqCst) {
                 return false;
             }
-        }
+            // read under the same lock that a sign-out's start takes: no sign-out can begin unseen in between
+            self.outs.load(Ordering::SeqCst)
+        };
         let me = self.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
                 let key = me.key_of_this_client(&watch)?;
                 let web = lock(&me.web).clone();
-                me.found_user(auto_link(&*web, &key, &code, want, &me.replaced)?);
+                // a sign-out since this began (it may have outwaited the sign-out's wait): the name of the account
+                // left is not changed, and what was found is not kept
+                let same = || me.outs.load(Ordering::SeqCst) == outs && !me.signing_out.load(Ordering::SeqCst);
+                let id = auto_link_while(&*web, &key, &code, want, &me.replaced, &same)?;
+                if same() {
+                    me.found_user(id);
+                }
                 Ok(())
             }));
             lock(&me.state).link_note = match r {
@@ -217,6 +245,7 @@ impl Account {
 
     /// Starts a job. Errs at once (words) when one is running.
     pub fn begin(self: &Arc<Self>, watch: Arc<Mutex<Watch>>, job: Job) -> Result<(), String> {
+        let out = matches!(job, Job::SignOut);
         {
             let mut s = lock(&self.state);
             // a linking job running in the background does not hold this up: the sign-in only ever adds this
@@ -226,12 +255,21 @@ impl Account {
             }
             s.phase = "working";
             s.note = "Starting the science client...".into();
+            // under the lock a linking reads `outs` with (begin_link): a sign-out never starts unseen by it
+            self.signing_out.store(out, Ordering::SeqCst);
+            if out {
+                self.outs.fetch_add(1, Ordering::SeqCst);
+            }
         }
         // from now on the client is not asked to leave (not even by a science switch turned off at the same moment)
         lock(&watch).hold_client();
         let me = self.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.run(&watch, job)));
+            if out {
+                me.forget_link(); // also after a sign-out that failed half way: nothing found before it is linked
+                me.signing_out.store(false, Ordering::SeqCst);
+            }
             // the hold ends before the phase does: a job that starts right after must not lose its hold to this one
             lock(&watch).release_client();
             match r {
@@ -280,6 +318,9 @@ impl Account {
                 Ok(())
             }
             Job::SignOut => {
+                // a linking that runs in the background ends first, and what it found is forgotten: a user ID it
+                // found must not become a link request after the sign-out (#106)
+                self.wait_for(|| !self.linking.load(Ordering::SeqCst), 60);
                 self.say("Starting the science client...");
                 let rpc = self.client(watch)?;
                 self.say("Signing out of Kessler@Home...");
