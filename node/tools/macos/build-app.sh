@@ -101,8 +101,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleDisplayName</key><string>Goosecoin Wallet (unsigned test)</string>
-    <key>CFBundleName</key><string>Goosecoin Wallet</string>
+    <key>CFBundleDisplayName</key><string>GOOSECOIN WALLET (unsigned test)</string>
+    <key>CFBundleName</key><string>GOOSECOIN WALLET</string>
     <key>CFBundleExecutable</key><string>goosecoin-wallet</string>
     <key>CFBundleIconFile</key><string>goosecoin-wallet</string>
     <key>CFBundleIdentifier</key><string>org.goosecoin.wallet.unsigned-test</string>
@@ -121,7 +121,7 @@ commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 dirty=""
 [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ] || dirty=" (with local changes)"
 cat > "$STAGE/UNSIGNED-TEST-BUILD.txt" <<NOTE
-Goosecoin Wallet $VER for macOS ($ARCH): UNSIGNED TEST BUILD
+GOOSECOIN WALLET $VER for macOS ($ARCH): UNSIGNED TEST BUILD
 
 This is NOT an official Goosecoin release. It is not signed by Apple or by the Goosecoin release key,
 it is not on the release log, and it never updates itself. Official releases, and how to check one,
