@@ -55,6 +55,9 @@ pub struct Settings {
     pub own_node: bool,
     /// Classic mining: mine as wallet 1.0.0 did (no huge pages, no hardware profile, no pipelining). Off by default.
     pub classic_mining: bool,
+    /// The speed test's result (crate::tune::Tuned as JSON), and how many automatic tests have run.
+    pub tuned: Option<Value>,
+    pub tune_tries: u32,
     pub pool_url: String,
     /// The person chose to mine solo: the default goose pool is not filled in again at the next start.
     pub solo: bool,
@@ -134,6 +137,11 @@ impl Settings {
             tray_hint_seen: v.get("tray_hint_seen").and_then(Value::as_bool).unwrap_or(false),
             own_node: v.get("own_node").and_then(Value::as_bool).unwrap_or(false),
             classic_mining: v.get("classic_mining").and_then(Value::as_bool).unwrap_or(false),
+            tuned: v
+                .get("tuned")
+                .filter(|t| crate::tune::Tuned::from_json(t).is_some())
+                .cloned(),
+            tune_tries: v.get("tune_tries").and_then(Value::as_u64).unwrap_or(0).min(99) as u32,
             pool_url: v.get("pool_url").and_then(Value::as_str).unwrap_or("").to_string(),
             solo: v.get("solo").and_then(Value::as_bool).unwrap_or(false),
             gpu_on: v.get("gpu_on").and_then(Value::as_bool).unwrap_or(false),
@@ -171,7 +179,7 @@ impl Settings {
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         write(
             &dir.join("settings.json"),
-            &json!({"threads": self.threads, "proxy": self.proxy, "start_mining": self.start_mining, "mining_toasts": self.mining_toasts, "idle_lock": self.idle_lock, "keep_in_tray": self.keep_in_tray, "language": self.language, "tray_hint_seen": self.tray_hint_seen, "own_node": self.own_node, "classic_mining": self.classic_mining,
+            &json!({"threads": self.threads, "proxy": self.proxy, "start_mining": self.start_mining, "mining_toasts": self.mining_toasts, "idle_lock": self.idle_lock, "keep_in_tray": self.keep_in_tray, "language": self.language, "tray_hint_seen": self.tray_hint_seen, "own_node": self.own_node, "classic_mining": self.classic_mining, "tuned": self.tuned, "tune_tries": self.tune_tries,
                     "pool_url": self.pool_url, "solo": self.solo, "gpu_on": self.gpu_on, "paused_until": self.paused_until,
                     "pause_on_battery": self.pause_on_battery, "temp_limit_c": self.temp_limit_c, "gpu_pct": self.gpu_pct,
                     "science_held": self.science_held, "sci_user": self.sci_user, "fetchers": self.fetchers,
@@ -278,7 +286,16 @@ fn read_activity(path: &Path) -> Read {
     Read::Items(items, seen, bad)
 }
 
-/// The copies of a damaged activity.json beside it, newest first (by when they were written).
+/// The order of copies written in one second: `damaged-<t>` first, then `damaged-<t>-1`, `-2`, ... (by number,
+/// not by text: "-10" comes after "-9").
+fn copy_order(f: &str) -> (u64, u64) {
+    let rest = f.strip_prefix("activity.json.damaged-").unwrap_or("");
+    let mut p = rest.split('-').map(|n| n.parse::<u64>().unwrap_or(0));
+    (p.next().unwrap_or(0), p.next().unwrap_or(0))
+}
+
+/// The copies of a damaged activity.json beside it, newest first (by when they were written; copies with the
+/// same time, as Windows often gives files written in one moment, by their names' numbers).
 fn copies(dir: &Path) -> Vec<(std::time::SystemTime, String)> {
     let mut v: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(dir)
         .map(|r| {
@@ -291,7 +308,7 @@ fn copies(dir: &Path) -> Vec<(std::time::SystemTime, String)> {
                 .collect()
         })
         .unwrap_or_default();
-    v.sort_by(|a, b| b.cmp(a));
+    v.sort_by_key(|(t, f)| std::cmp::Reverse((*t, copy_order(f))));
     v
 }
 
@@ -311,11 +328,14 @@ fn copy_aside(path: &Path) -> Result<String, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut name = format!("activity.json.damaged-{t}");
-    let mut k = 1;
+    // a number past every copy of this second, never one a pruned copy had (a reused name would sort as the oldest
+    // where the times tie)
+    let next = had.iter().filter(|(_, f)| copy_order(f).0 == t).map(|(_, f)| copy_order(f).1 + 1).max();
+    let mut k = next.unwrap_or(0);
+    let mut name = if k == 0 { format!("activity.json.damaged-{t}") } else { format!("activity.json.damaged-{t}-{k}") };
     while dir.join(&name).exists() {
-        name = format!("activity.json.damaged-{t}-{k}");
         k += 1;
+        name = format!("activity.json.damaged-{t}-{k}");
     }
     let to = dir.join(&name);
     std::fs::write(&to, &bytes).map_err(|e| e.to_string())?;
@@ -684,6 +704,34 @@ mod tests {
         std::fs::write(dir.join("activity.json"), big).unwrap();
         let c = Activity::load(&dir);
         assert_eq!((c.items.len(), c.notice.is_none()), (1, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copies_written_at_the_same_time_go_by_their_numbers() {
+        let dir = tmp("same-time");
+        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        for n in ["activity.json.damaged-9", "activity.json.damaged-9-1", "activity.json.damaged-9-10", "activity.json.damaged-9-2"] {
+            let f = std::fs::File::create(dir.join(n)).unwrap();
+            f.set_modified(t).unwrap(); // as Windows can give files written in one moment
+        }
+        let order: Vec<String> = copies(&dir).into_iter().map(|(_, f)| f).collect();
+        assert_eq!(order, ["activity.json.damaged-9-10", "activity.json.damaged-9-2", "activity.json.damaged-9-1", "activity.json.damaged-9"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        // many damaged files in one moment (the Windows CI failure): a pruned copy's name is never used again,
+        // so the newest copy stays first and a second start copies nothing
+        let dir = tmp("same-time-prune");
+        for k in 0..(DAMAGED_KEPT + 4) {
+            std::fs::write(dir.join("activity.json"), format!("nonsense {k}")).unwrap();
+            let _ = Activity::load(&dir);
+            for f in damaged(&dir) {
+                std::fs::File::options().write(true).open(dir.join(f)).unwrap().set_modified(t).unwrap();
+            }
+        }
+        let left = damaged(&dir);
+        assert_eq!(left.len(), DAMAGED_KEPT);
+        let _ = Activity::load(&dir);
+        assert_eq!(damaged(&dir), left, "the same damaged file is not copied again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

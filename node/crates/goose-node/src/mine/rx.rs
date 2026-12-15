@@ -10,7 +10,7 @@
 //! stay in light mode. The core's own checks use `goose_rules::pow`, which keeps caches of its own, as
 //! the Python reference does (two caches of 256 MiB for the tip's key while the node mines).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -167,6 +167,10 @@ fn large_pages_wanted() -> bool {
 
 static CLASSIC: AtomicBool = AtomicBool::new(false);
 static CLASSIC_GEN: AtomicU64 = AtomicU64::new(0);
+static PIPELINING: AtomicBool = AtomicBool::new(true);
+/// What the newest dataset got: 0 none yet or light mode, 1 normal memory, 2 transparent huge pages, 3 huge pages.
+static PAGES_NOW: AtomicU8 = AtomicU8::new(0);
+static BUILDS: AtomicU64 = AtomicU64::new(0);
 
 /// Classic mining: mine as wallet 1.0.0 did, for a computer where the newer ways do not help. No huge
 /// pages, no free-memory check before fast mode, no pipelined hashing, and the dataset is kept while the
@@ -187,6 +191,39 @@ pub fn classic() -> bool {
 /// Changes each time classic mining is switched: a mining thread that saw another number makes a new VM.
 pub fn classic_gen() -> u64 {
     CLASSIC_GEN.load(Ordering::SeqCst)
+}
+
+/// Pipelined hashing on or off (the speed test's choice, issue 139). The threads switch within one hash
+/// and keep their VMs and the dataset. Classic mining never pipelines.
+pub fn set_pipelining(on: bool) {
+    PIPELINING.store(on, Ordering::SeqCst);
+}
+
+/// Hashes are pipelined: the end of one overlaps the start of the next.
+pub fn pipelining() -> bool {
+    !classic() && PIPELINING.load(Ordering::SeqCst)
+}
+
+/// The memory of the newest dataset: "huge pages", "transparent huge pages", "normal memory", or `None`
+/// (no dataset yet, or light mode). For the speed test's result line.
+pub fn pages_now() -> Option<&'static str> {
+    match PAGES_NOW.load(Ordering::SeqCst) {
+        3 => Some("huge pages"),
+        2 => Some("transparent huge pages"),
+        1 => Some("normal memory"),
+        _ => None,
+    }
+}
+
+/// CPU seconds used so far by every program (all cores added up) and by this one (goose_ffi::hw::cpu_times),
+/// for the speed test: what other programs used in a window is the difference.
+pub fn cpu_times() -> Option<(f64, f64)> {
+    hw::cpu_times().map(|c| (c.all_busy, c.own))
+}
+
+/// How many datasets were built (or tried) so far: the speed test drops a window in which one was.
+pub fn dataset_builds() -> u64 {
+    BUILDS.load(Ordering::SeqCst)
 }
 
 static LOW_MEMORY_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -267,6 +304,8 @@ impl FastStore {
                 // one build at a time: an entry replaced while it was still being built (classic mining
                 // switched mid-build) finishes first, and its memory is then waited for like any old one
                 let _one = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+                BUILDS.fetch_add(1, Ordering::SeqCst);
+                PAGES_NOW.store(0, Ordering::SeqCst); // light mode until a dataset is there
                 let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
                 let large = large_pages_wanted();
                 wait_until_let_go(old.and_then(|o| o.watch()), OLD_DATASET_WAIT); // its memory is wanted back first
@@ -277,6 +316,12 @@ impl FastStore {
                 let t = Instant::now();
                 match std::panic::catch_unwind(|| Dataset::new(&c, flags, threads)) {
                     Ok(Ok(ds)) => {
+                        let code = match ds.pages() {
+                            Pages::Large => 3,
+                            Pages::Transparent => 2,
+                            Pages::Normal => 1,
+                        };
+                        PAGES_NOW.store(code, Ordering::SeqCst);
                         log::info(&format!(
                             "RandomX fast mode: dataset built in {:.1} s, {}",
                             t.elapsed().as_secs_f64(),
@@ -317,6 +362,7 @@ impl FastStore {
         });
         if unused {
             g.take();
+            PAGES_NOW.store(0, Ordering::SeqCst);
         }
     }
 }
