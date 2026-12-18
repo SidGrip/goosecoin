@@ -40,6 +40,8 @@ pub fn tray_words(language: &str) -> (&'static str, &'static str) {
         "pt-BR" => ("Abrir", "Sair"),
         "ru" => ("Открыть", "Выйти"),
         "id" => ("Buka", "Keluar"),
+        "hi" => ("खोलें", "बाहर निकलें"),
+        "bn" => ("খুলুন", "প্রস্থান"),
         _ => ("Open", "Quit"),
     }
 }
