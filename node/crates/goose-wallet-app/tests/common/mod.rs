@@ -55,16 +55,19 @@ impl Fake {
         let root = std::env::temp_dir().join(format!("goose-fakeboinc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("state")).unwrap();
+        // macOS: the temp folder is a link (`/var` is `/private/var`); the client reports its real folder (`$PWD`)
+        let root = std::fs::canonicalize(&root).unwrap();
         let r = root.display();
         std::fs::write(root.join("state/gpu"), "according to prefs").unwrap();
         std::fs::write(root.join("state/cpu"), "according to prefs").unwrap();
         let ends = if kind == Kind::Stuck { 0 } else { 1 };
         let client = format!(
-            "#!/bin/sh\necho \"$PWD|$*\" >> '{r}/client.log'\nrm -f '{r}/quit'\necho $$ > '{r}/pid'\n\
+            "#!/bin/sh\necho \"$PWD|$*\" >> '{r}/client.log'\nrm -f '{r}/quit' '{r}/up'\necho $$ > '{r}/pid'\n\
              if [ ! -s gui_rpc_auth.cfg ]; then echo made-by-the-client-itself > gui_rpc_auth.cfg; fi\n\
              cp gui_rpc_auth.cfg '{r}/state/pw'\ntouch '{r}/up'\n\
              if [ -f '{r}/family' ]; then sleep 600 & echo $! > '{r}/grand'; fi\n\
-             while [ ! -f '{r}/quit' ] || [ {ends} = 0 ]; do sleep 0.05; done\nrm -f '{r}/up'\n"
+             while [ ! -f '{r}/quit' ] || [ {ends} = 0 ]; do sleep 0.05; done\n\
+             if [ \"$(cat '{r}/pid')\" = \"$$\" ]; then rm -f '{r}/up'; fi\n"
         );
         std::fs::write(root.join("boinc"), client).unwrap();
         std::fs::set_permissions(root.join("boinc"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -180,14 +183,33 @@ impl Fake {
     }
 }
 
-fn alive(root: &std::path::Path) -> bool {
-    std::fs::read_to_string(root.join("pid"))
-        .ok()
-        .and_then(|p| p.trim().parse::<u32>().ok())
-        .is_some_and(|p| {
-            // a zombie (ended, not yet waited for) does not count
-            std::fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|s| !s.contains(") Z "))
+/// A process still running. Linux reads `/proc` (as before). Elsewhere (macOS has no `/proc`) a signal 0 says whether
+/// the number is in use, and only then `ps` is asked for its state, so that a zombie (ended, not yet waited for) does
+/// not count; `ps` is only started for a process that exists, which keeps the stand-in's port quick to answer.
+pub fn pid_running(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 only asks whether the process exists; it is never delivered
+        if unsafe { kill(pid as i32, 0) } != 0 {
+            return false;
+        }
+        let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).stderr(std::process::Stdio::null()).output();
+        out.is_ok_and(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            o.status.success() && !s.trim().is_empty() && !s.trim().starts_with('Z')
         })
+    }
+}
+
+fn alive(root: &std::path::Path) -> bool {
+    std::fs::read_to_string(root.join("pid")).ok().and_then(|p| p.trim().parse::<u32>().ok()).is_some_and(pid_running)
 }
 
 fn up(root: &std::path::Path) -> bool {
