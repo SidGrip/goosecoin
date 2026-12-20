@@ -98,7 +98,7 @@ def main():
         if not (out / MARK).is_file():
             die(f"{out} is in the way")
         shutil.rmtree(out)
-    shutil.copytree(UI, out, ignore=shutil.ignore_patterns("dev", "vercel.json"))
+    shutil.copytree(UI, out, ignore=shutil.ignore_patterns("dev", "vercel.json", "faucet.js", "faucet-scene.js"))
     (out / MARK).write_bytes(b"built by web/build.py\n")   # bytes, here and below: the same files on Windows (no CRLF)
     for pkg, info in packages.items():
         (out / "vendor" / pkg).mkdir(parents=True, exist_ok=True)
@@ -114,7 +114,7 @@ def main():
     ).encode())
 
     page = (UI / "index.html").read_text("utf-8")
-    scripts = re.findall(r'<script src="([^"]+)"></script>', page)
+    scripts = [s for s in re.findall(r'<script src="([^"]+)"></script>', page) if s not in ("faucet.js", "faucet-scene.js")]
     if "app.js" not in scripts:
         die("ui/index.html has no app.js script")
     # the scripts run in order once the page is read: goose-web.js (a module) first, so window.goose is there for app.js
