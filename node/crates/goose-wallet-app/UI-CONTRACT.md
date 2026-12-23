@@ -198,7 +198,16 @@ can install sooner with "Update now"; every check still applies. Once a new vers
 not a password wallet that is open (the restart would lock it; that one restarts when it is locked or
 closed). Mining and science carry on as they were: science resumes only if the person's switch was on
 and not paused, never science that was off (`restart.json` in the data folder, read once by the next
-start). A build from source does not update itself (`state` "off") and makes no update request.
+start). The screens promise that restart only to a wallet that makes it (issue 220): a wallet that is open
+with a password (`app.info`: `wallet` "open" and `protected` true) reads "Quit the wallet and open it again
+to finish the update", on the Updates card and in Settings' checks, and why it does not restart by itself.
+The `note` of "installed" and the refusal of a second "Update now" promise no restart. A version put in
+place is still "installed" after a later look of that run that finds it the newest, also when "Update now"
+put it in place before its wait was over (it is never shown as waiting again). Where it is shown as
+"installed", a look that cannot reach the release log leaves it so (`checked_at` then stays at the last look
+that did reach it). A newer version, or a look that is refused or fails, shows as it does for any wallet,
+until a look reaches the log again.
+A build from source does not update itself (`state` "off") and makes no update request.
 
 | name | args | answer |
 |---|---|---|
